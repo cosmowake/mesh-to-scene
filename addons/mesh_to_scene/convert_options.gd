@@ -18,6 +18,11 @@ enum SceneRoot {
 	STATIC_BODY, ## Root is a StaticBody3D; the mesh and collision are its children.
 }
 
+enum MaterialMode {
+	KEEP_EMBEDDED, ## Each scene carries its own copy of the source materials.
+	SHARED_FOLDER, ## Materials live as .tres files in one folder, shared by name.
+}
+
 enum ExistingScenes {
 	UPDATE, ## Refresh the generated mesh/collision nodes, keep everything the user added.
 	REPLACE, ## Rebuild the scene from scratch, discarding manual edits.
@@ -37,6 +42,23 @@ var recursive: bool = true
 
 ## File extensions (lower-case, no dot) to include while scanning.
 var extensions: PackedStringArray = ["fbx", "glb", "gltf"]
+
+## Name of each generated scene (and MeshLibrary item). Tokens: {name} mesh node
+## name, {file} source file name without extension, {folder} source file's
+## folder name, {index} position of the mesh in its file (0-based).
+var name_template: String = "{name}"
+
+## How materials are stored, see [enum MaterialMode].
+var material_mode: MaterialMode = MaterialMode.KEEP_EMBEDDED
+
+## Folder (res:// path) for shared materials when [member material_mode] is
+## SHARED_FOLDER. A material named "Stone" is stored as Stone.tres; an existing
+## file is reused as is, so edits made to it are kept.
+var materials_folder: String = ""
+
+## Optional [MeshToSceneMaterialMap] (res:// path) that replaces source materials
+## by name. It takes priority over the shared folder.
+var material_map_path: String = ""
 
 ## Whether to generate collision for each mesh.
 var add_collision: bool = false
@@ -88,6 +110,10 @@ func validate() -> String:
 		return "Output folder is required."
 	if extensions.is_empty():
 		return "Select at least one file type to scan."
+	if material_mode == MaterialMode.SHARED_FOLDER and materials_folder.is_empty():
+		return "Materials folder is required when materials are shared."
+	if not material_map_path.is_empty() and not ResourceLoader.exists(material_map_path):
+		return "Material map not found: %s" % material_map_path
 	if generate_mesh_library:
 		if library_path.is_empty():
 			return "MeshLibrary path is required when 'Generate MeshLibrary' is on."

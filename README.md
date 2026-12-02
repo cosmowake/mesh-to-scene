@@ -21,6 +21,7 @@ MeshLibrary in one pass.
 - Safe to re-run: scenes are updated in place (your edits and level instances
   survive) and MeshLibrary items keep their ids, so painted GridMaps stay intact.
 - Collision layer and mask for the generated bodies.
+- Shared materials folder, material replacement by name, and name templates.
 - Live file count, progress bar, and a color-coded result log. Settings are
   remembered between sessions.
 

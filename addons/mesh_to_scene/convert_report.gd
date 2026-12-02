@@ -24,6 +24,9 @@ var skipped_files: PackedStringArray = []
 ## res:// paths of updated scenes whose root type differs from the selected one.
 var kept_root_type: PackedStringArray = []
 
+## res:// paths of materials saved to the shared materials folder this run.
+var materials_extracted: PackedStringArray = []
+
 ## Non-fatal notes (e.g. animated meshes exported as static geometry).
 var warnings: PackedStringArray = []
 
@@ -56,6 +59,8 @@ func summary() -> String:
 		lines.append("Skipped (already exist): %d" % skipped_existing.size())
 	if skipped_files.size() > 0:
 		lines.append("Skipped files (no mesh): %d" % skipped_files.size())
+	if materials_extracted.size() > 0:
+		lines.append("Materials extracted: %d" % materials_extracted.size())
 	if not library_path.is_empty():
 		lines.append("MeshLibrary: %s" % library_path)
 		lines.append(library_line())

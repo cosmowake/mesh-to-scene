@@ -39,6 +39,13 @@ static func convert(options: MeshToSceneOptions, progress := Callable()) -> Mesh
 		report.warnings.append("No matching mesh files found in %s" % options.source_folder)
 		return report
 
+	var run := _RunState.new()
+	if not options.material_map_path.is_empty():
+		run.material_map = load(options.material_map_path) as MeshToSceneMaterialMap
+		if run.material_map == null:
+			report.errors.append("%s is not a Mesh to Scene material map." % options.material_map_path)
+			return report
+
 	var total := files.size()
 
 	for i in files.size():
@@ -46,7 +53,7 @@ static func convert(options: MeshToSceneOptions, progress := Callable()) -> Mesh
 		if progress.is_valid():
 			progress.call(i, total, "Converting %s" % file_path.get_file())
 		await _yield_frame()
-		_convert_file(file_path, options, report)
+		_convert_file(file_path, options, report, run)
 
 	# Build the library from the scenes that were just created, so it is always a
 	# faithful reflection of them (same meshes, same collision).
@@ -61,6 +68,16 @@ static func convert(options: MeshToSceneOptions, progress := Callable()) -> Mesh
 	if progress.is_valid():
 		progress.call(1, 1, "Done")
 	return report
+
+
+## State shared by every file of one run.
+class _RunState:
+	## Replacement table loaded from [member MeshToSceneOptions.material_map_path].
+	var material_map: MeshToSceneMaterialMap
+	## Material name -> resolved shared material (SHARED_FOLDER mode only).
+	var shared_materials := {}
+	## Output scene path -> source description, to catch two meshes with one name.
+	var scene_sources := {}
 
 
 ## Yields one idle frame so the caller's UI can repaint. Does nothing when no
@@ -104,7 +121,8 @@ static func _gather_files(folder: String, options: MeshToSceneOptions) -> Packed
 static func _convert_file(
 	file_path: String,
 	options: MeshToSceneOptions,
-	report: MeshToSceneReport
+	report: MeshToSceneReport,
+	run: _RunState
 ) -> void:
 	var packed := load(file_path) as PackedScene
 	if packed == null:
@@ -125,7 +143,8 @@ static func _convert_file(
 			"%s contains a skeleton/skin; meshes are exported as static geometry." % file_path.get_file()
 		)
 
-	for mesh_node in mesh_nodes:
+	for index in mesh_nodes.size():
+		var mesh_node := mesh_nodes[index]
 		if mesh_node.mesh == null:
 			continue
 		# Bake the node's transform (the FBX/glTF axis and unit conversion) into
@@ -135,7 +154,9 @@ static func _convert_file(
 		# makes the library match the scenes.
 		var xform := _transform_relative_to(mesh_node, instance)
 		var baked := _bake_mesh(mesh_node.mesh, xform)
-		_save_mesh_scene(baked, mesh_node.name, file_path, options, report)
+		_apply_materials(baked, file_path, options, report, run)
+		var scene_name := format_name(options, mesh_node.name, file_path, index)
+		_save_mesh_scene(baked, scene_name, "%s:%s" % [file_path.get_file(), mesh_node.name], file_path, options, report, run)
 
 	instance.free()
 
@@ -196,19 +217,30 @@ static func _transform_relative_to(node: Node3D, root: Node) -> Transform3D:
 ## in [member MeshToSceneReport.created_scenes] so the library can include it.
 static func _save_mesh_scene(
 	mesh: Mesh,
-	node_name: String,
+	scene_name: String,
+	source_label: String,
 	source_file: String,
 	options: MeshToSceneOptions,
-	report: MeshToSceneReport
+	report: MeshToSceneReport,
+	run: _RunState
 ) -> void:
-	var scene_name := _sanitize(node_name)
 	var out_dir := _output_dir_for(source_file, options)
+	var out_path := out_dir.path_join("%s.tscn" % scene_name)
+
+	# Two meshes resolving to the same scene would silently overwrite each other.
+	if run.scene_sources.has(out_path):
+		report.warnings.append(
+			"%s would be produced by more than one mesh (%s and %s); only the first was kept. Add {file} or {index} to the name template."
+			% [out_path, run.scene_sources[out_path], source_label]
+		)
+		return
+	run.scene_sources[out_path] = source_label
+
 	var save_error := _ensure_dir(out_dir)
 	if save_error != OK:
 		report.errors.append("Could not create folder %s (error %d)" % [out_dir, save_error])
 		return
 
-	var out_path := out_dir.path_join("%s.tscn" % scene_name)
 	var existed := FileAccess.file_exists(out_path)
 
 	if existed and options.existing_scenes == MeshToSceneOptions.ExistingScenes.SKIP:
@@ -513,6 +545,106 @@ static func _ensure_dir(path: String) -> int:
 	if DirAccess.dir_exists_absolute(path):
 		return OK
 	return DirAccess.make_dir_recursive_absolute(path)
+
+
+## Applies [member MeshToSceneOptions.name_template] for one mesh and returns a
+## file-name-safe scene name.
+static func format_name(options: MeshToSceneOptions, node_name: String, source_file: String, index: int) -> String:
+	var template := options.name_template.strip_edges()
+	if template.is_empty():
+		template = "{name}"
+	var result := template.format({
+		"name": node_name,
+		"file": source_file.get_file().get_basename(),
+		"folder": source_file.get_base_dir().get_file(),
+		"index": index,
+	})
+	return _sanitize(result)
+
+
+## Swaps each surface material of [param mesh] according to the material map and
+## the material mode (see [MeshToSceneOptions.MaterialMode]).
+static func _apply_materials(
+	mesh: ArrayMesh,
+	source_file: String,
+	options: MeshToSceneOptions,
+	report: MeshToSceneReport,
+	run: _RunState
+) -> void:
+	for surface in mesh.get_surface_count():
+		var material := mesh.surface_get_material(surface)
+		if material == null:
+			continue
+		var material_name := material.resource_name
+		if material_name.is_empty():
+			material_name = "%s_%d" % [source_file.get_file().get_basename(), surface]
+		var resolved := _resolve_material(material, material_name, options, report, run)
+		if resolved != material:
+			mesh.surface_set_material(surface, resolved)
+
+
+static func _resolve_material(
+	material: Material,
+	material_name: String,
+	options: MeshToSceneOptions,
+	report: MeshToSceneReport,
+	run: _RunState
+) -> Material:
+	if run.material_map != null:
+		var mapped := run.material_map.get_material(material_name)
+		if mapped != null:
+			return mapped
+
+	if options.material_mode != MeshToSceneOptions.MaterialMode.SHARED_FOLDER:
+		return material
+
+	if run.shared_materials.has(material_name):
+		return run.shared_materials[material_name]
+
+	var path := options.materials_folder.path_join("%s.tres" % _sanitize(material_name))
+	var shared: Material
+	if ResourceLoader.exists(path):
+		# Reuse what is there: the user may have tuned it since it was extracted.
+		shared = load(path) as Material
+		if shared == null:
+			report.warnings.append("%s is not a material; kept the original %s." % [path, material_name])
+			shared = material
+	else:
+		var dir_error := _ensure_dir(options.materials_folder)
+		var copy := material.duplicate() as Material
+		copy.resource_name = material_name
+		var save_error := ResourceSaver.save(copy, path) if dir_error == OK else dir_error
+		if save_error == OK:
+			# Load the saved file back so scenes reference it instead of embedding a copy.
+			shared = ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_REPLACE) as Material
+			report.materials_extracted.append(path)
+		else:
+			report.errors.append("Could not save material %s (error %d)" % [path, save_error])
+			shared = material
+	run.shared_materials[material_name] = shared
+	return shared
+
+
+## Names of every material used by the meshes [param options] would convert,
+## e.g. to pre-fill a [MeshToSceneMaterialMap]. Unnamed materials are left out.
+static func collect_material_names(options: MeshToSceneOptions) -> PackedStringArray:
+	var names: PackedStringArray = []
+	for file_path in gather_files(options):
+		var packed := load(file_path) as PackedScene
+		if packed == null:
+			continue
+		var instance := packed.instantiate()
+		var mesh_nodes: Array[MeshInstance3D] = []
+		_collect_mesh_instances(instance, mesh_nodes)
+		for mesh_node in mesh_nodes:
+			if mesh_node.mesh == null:
+				continue
+			for surface in mesh_node.mesh.get_surface_count():
+				var material := mesh_node.mesh.surface_get_material(surface)
+				if material != null and not material.resource_name.is_empty() and not material.resource_name in names:
+					names.append(material.resource_name)
+		instance.free()
+	return names
 
 
 ## Makes a string safe to use as a file name, falling back to "mesh" if empty.

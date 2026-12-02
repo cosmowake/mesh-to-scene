@@ -29,6 +29,14 @@ var _layer_picker: MenuButton
 var _mask_picker: MenuButton
 var _scene_root_option: OptionButton
 
+var _name_template_edit: LineEdit
+var _name_preview_label: Label
+
+var _material_mode_option: OptionButton
+var _materials_group: VBoxContainer
+var _materials_folder_edit: LineEdit
+var _material_map_edit: LineEdit
+
 var _output_edit: LineEdit
 var _layout_option: OptionButton
 var _existing_option: OptionButton
@@ -76,6 +84,12 @@ func _ready() -> void:
 	_add_heading("Scene")
 	_scene_root_option = _add_option("Scene root", ["MeshInstance3D", "StaticBody3D"],
 		"Root node of each generated scene.\nMeshInstance3D: collision (if any) is nested in a StaticBody3D.\nStaticBody3D: the mesh and collision are its children.")
+	_name_template_edit = _add_line_edit("Name template", "{name}",
+		"Name of each scene and MeshLibrary item.\nTokens: {name} mesh node name, {file} source file name, {folder} source folder name, {index} mesh number within its file.")
+	_name_template_edit.text_changed.connect(func(_t: String) -> void: _update_name_preview())
+	_name_preview_label = Label.new()
+	_name_preview_label.add_theme_color_override("font_color", Color(0.6, 0.63, 0.72))
+	add_child(_name_preview_label)
 	_collision_check = _add_check("Add collision", false, "Generate a collision shape for each mesh.")
 	_collision_check.toggled.connect(_on_collision_toggled)
 	_collision_group = VBoxContainer.new()
@@ -89,6 +103,25 @@ func _ready() -> void:
 		"Physics layers the generated StaticBody3D detects.", _collision_group)
 	_set_layer_bits(_layer_picker, 1)
 	_set_layer_bits(_mask_picker, 1)
+
+	_add_separator()
+	_add_heading("Materials")
+	_material_mode_option = _add_option("Storage", ["Keep in each scene", "Shared folder"],
+		"Keep in each scene: every scene embeds its own copy of the source materials.\nShared folder: each material is saved once as <name>.tres in one folder and shared by every scene. A file that already exists there is reused as is, so you can tweak shared materials and re-run safely.")
+	_material_mode_option.item_selected.connect(func(_i: int) -> void: _on_material_mode_changed())
+	_materials_group = VBoxContainer.new()
+	add_child(_materials_group)
+	_materials_folder_edit = _add_folder_row("Materials folder", "",
+		"Folder holding the shared materials, e.g. res://materials.", _materials_group)
+	_material_map_edit = _add_folder_row("Material map (optional)", "",
+		"A Mesh to Scene material map: replaces source materials by name with materials of your choice. Takes priority over the shared folder.",
+		self, true)
+	var create_map := Button.new()
+	create_map.text = "Create / fill map from source"
+	create_map.tooltip_text = "Write every material name found in the source files into the map (creating it if needed) and open it in the Inspector, ready for you to assign replacements."
+	create_map.pressed.connect(_on_create_map_pressed)
+	add_child(create_map)
+	_inputs.append(create_map)
 
 	_add_separator()
 	_add_heading("Output")
@@ -137,6 +170,8 @@ func _ready() -> void:
 	add_child(_log)
 
 	_load_settings()
+	_on_material_mode_changed()
+	_update_name_preview()
 	_on_collision_toggled(_collision_check.button_pressed)
 	_on_generate_library_toggled(_gen_library_check.button_pressed)
 	_refresh_convert_enabled()
@@ -178,8 +213,9 @@ func _add_check(text: String, pressed: bool, tooltip := "", parent: Node = self)
 	return check
 
 
-## Adds a "Label: [LineEdit] [...]" row that opens a folder picker and returns the LineEdit.
-func _add_folder_row(label_text: String, value: String, tooltip := "", parent: Node = self) -> LineEdit:
+## Adds a "Label: [LineEdit] [...]" row that opens a folder picker (or, with
+## [param pick_file], a resource file picker) and returns the LineEdit.
+func _add_folder_row(label_text: String, value: String, tooltip := "", parent: Node = self, pick_file := false) -> LineEdit:
 	var label := Label.new()
 	label.text = label_text
 	label.tooltip_text = tooltip
@@ -196,12 +232,30 @@ func _add_folder_row(label_text: String, value: String, tooltip := "", parent: N
 
 	var browse := Button.new()
 	browse.text = "..."
-	browse.tooltip_text = "Browse for a folder"
-	browse.pressed.connect(_pick_folder.bind(edit))
+	if pick_file:
+		browse.tooltip_text = "Browse for a file"
+		browse.pressed.connect(_pick_file.bind(edit, EditorFileDialog.FILE_MODE_OPEN_FILE))
+	else:
+		browse.tooltip_text = "Browse for a folder"
+		browse.pressed.connect(_pick_folder.bind(edit))
 	row.add_child(browse)
 	_inputs.append(browse)
 
 	parent.add_child(row)
+	return edit
+
+
+## Adds a "Label: [LineEdit]" row and returns the LineEdit.
+func _add_line_edit(label_text: String, value: String, tooltip := "", parent: Node = self) -> LineEdit:
+	var label := Label.new()
+	label.text = label_text
+	label.tooltip_text = tooltip
+	parent.add_child(label)
+	var edit := LineEdit.new()
+	edit.text = value
+	edit.tooltip_text = tooltip
+	parent.add_child(edit)
+	_inputs.append(edit)
 	return edit
 
 
@@ -356,6 +410,8 @@ func _update_scan_count() -> void:
 
 	var count := MeshToSceneConverter.gather_files(options).size()
 	_count_label.text = "Found: %d mesh file(s)" % count
+	if _name_preview_label:
+		_update_name_preview()
 
 
 ## Muted placeholder shown in the log until the first conversion runs.
@@ -402,10 +458,83 @@ func _pick_folder(target: LineEdit) -> void:
 	dialog.popup_centered_ratio(0.5)
 
 
+func _pick_file(target: LineEdit, mode: EditorFileDialog.FileMode, on_done := Callable()) -> void:
+	if _editor_base == null:
+		return
+	var dialog := EditorFileDialog.new()
+	dialog.file_mode = mode
+	dialog.access = EditorFileDialog.ACCESS_RESOURCES
+	dialog.add_filter("*.tres", "Text resource")
+	dialog.add_filter("*.res", "Binary resource")
+	dialog.title = "Select material map"
+	_editor_base.add_child(dialog)
+	dialog.file_selected.connect(func(path: String) -> void:
+		target.text = path
+		dialog.queue_free()
+		if on_done.is_valid():
+			on_done.call())
+	dialog.canceled.connect(func() -> void: dialog.queue_free())
+	dialog.popup_centered_ratio(0.5)
+
+
 func _on_open_folder_pressed() -> void:
 	if _last_output_folder.is_empty():
 		return
 	OS.shell_open(ProjectSettings.globalize_path(_last_output_folder))
+
+
+# --- Materials and names ----------------------------------------------------
+
+func _on_material_mode_changed() -> void:
+	_materials_group.visible = _material_mode_option.selected == MeshToSceneOptions.MaterialMode.SHARED_FOLDER
+
+
+## Shows what the name template produces for the first mesh file in the source.
+func _update_name_preview() -> void:
+	var options := MeshToSceneOptions.new()
+	options.name_template = _name_template_edit.text
+	var sample_file := "res://kit/walls/wall_kit.glb"
+	var source := _source_edit.text.strip_edges()
+	if not source.is_empty() and DirAccess.dir_exists_absolute(source):
+		options.source_folder = source
+		options.recursive = _recursive_check.button_pressed
+		options.extensions = _selected_extensions()
+		var files := MeshToSceneConverter.gather_files(options)
+		if not files.is_empty():
+			sample_file = files[0]
+	_name_preview_label.text = "e.g. %s.tscn" % MeshToSceneConverter.format_name(options, "MeshName", sample_file, 0)
+
+
+## Fills the material map with every material name found in the source files,
+## creating the map file first if needed, then opens it in the Inspector.
+func _on_create_map_pressed() -> void:
+	var source := _source_edit.text.strip_edges()
+	if source.is_empty() or not DirAccess.dir_exists_absolute(source):
+		_log.text = "[color=#e06c75]Set a valid source folder first.[/color]"
+		return
+	if _material_map_edit.text.strip_edges().is_empty():
+		_pick_file(_material_map_edit, EditorFileDialog.FILE_MODE_SAVE_FILE, _on_create_map_pressed)
+		return
+
+	var path := _material_map_edit.text.strip_edges()
+	var map: MeshToSceneMaterialMap
+	if ResourceLoader.exists(path):
+		map = load(path) as MeshToSceneMaterialMap
+		if map == null:
+			_log.text = "[color=#e06c75]%s is not a material map.[/color]" % path
+			return
+	else:
+		map = MeshToSceneMaterialMap.new()
+
+	var options := _collect_options()
+	var added := map.add_missing(MeshToSceneConverter.collect_material_names(options))
+	var error := ResourceSaver.save(map, path)
+	if error != OK:
+		_log.text = "[color=#e06c75]Could not save %s (error %d)[/color]" % [path, error]
+		return
+	EditorInterface.get_resource_filesystem().update_file(path)
+	EditorInterface.edit_resource(load(path))
+	_log.text = "Material map: %d name(s) added, %d total. Assign replacements in the Inspector." % [added, map.entries.size()]
 
 
 # --- Conversion -------------------------------------------------------------
@@ -463,6 +592,8 @@ func _show_report(report: MeshToSceneReport) -> void:
 		lines.append("Skipped (already exist): %d" % report.skipped_existing.size())
 	if report.skipped_files.size() > 0:
 		lines.append("Skipped (no mesh): %d" % report.skipped_files.size())
+	if report.materials_extracted.size() > 0:
+		lines.append("Materials extracted: %d" % report.materials_extracted.size())
 	if not report.library_path.is_empty():
 		lines.append("MeshLibrary: %s" % report.library_path)
 		lines.append(report.library_line())
@@ -499,6 +630,11 @@ func _collect_options() -> MeshToSceneOptions:
 	options.collision_mask = _get_layer_bits(_mask_picker)
 	options.scene_root = _scene_root_option.selected
 
+	options.name_template = _name_template_edit.text.strip_edges()
+	options.material_mode = _material_mode_option.selected
+	options.materials_folder = _materials_folder_edit.text.strip_edges()
+	options.material_map_path = _material_map_edit.text.strip_edges()
+
 	options.output_folder = _output_edit.text.strip_edges()
 	options.output_layout = _layout_option.selected
 	options.existing_scenes = _existing_option.selected
@@ -527,6 +663,10 @@ func _save_settings(options: MeshToSceneOptions) -> void:
 	config.set_value("mesh_to_scene", "collision_layer", options.collision_layer)
 	config.set_value("mesh_to_scene", "collision_mask", options.collision_mask)
 	config.set_value("mesh_to_scene", "scene_root", options.scene_root)
+	config.set_value("mesh_to_scene", "name_template", options.name_template)
+	config.set_value("mesh_to_scene", "material_mode", options.material_mode)
+	config.set_value("mesh_to_scene", "materials_folder", options.materials_folder)
+	config.set_value("mesh_to_scene", "material_map_path", options.material_map_path)
 	config.set_value("mesh_to_scene", "output_folder", options.output_folder)
 	config.set_value("mesh_to_scene", "output_layout", options.output_layout)
 	config.set_value("mesh_to_scene", "existing_scenes", options.existing_scenes)
@@ -555,6 +695,10 @@ func _load_settings() -> void:
 	_set_layer_bits(_mask_picker, config.get_value("mesh_to_scene", "collision_mask", 1))
 	_scene_root_option.selected = config.get_value("mesh_to_scene", "scene_root", 0)
 
+	_name_template_edit.text = config.get_value("mesh_to_scene", "name_template", "{name}")
+	_material_mode_option.selected = config.get_value("mesh_to_scene", "material_mode", 0)
+	_materials_folder_edit.text = config.get_value("mesh_to_scene", "materials_folder", "")
+	_material_map_edit.text = config.get_value("mesh_to_scene", "material_map_path", "")
 	_output_edit.text = config.get_value("mesh_to_scene", "output_folder", "")
 	_layout_option.selected = config.get_value("mesh_to_scene", "output_layout", 0)
 	_existing_option.selected = config.get_value("mesh_to_scene", "existing_scenes", 0)

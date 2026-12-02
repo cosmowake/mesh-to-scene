@@ -20,6 +20,9 @@ MeshLibrary in one pass.
   instances in levels stay intact) and MeshLibrary items keep their ids, so
   tiles already painted in a GridMap stay put.
 - Collision layer and mask for the generated bodies.
+- Shared materials: save each material once to a folder and reuse it across all
+  scenes (and kits), or swap materials by name with a material map.
+- Name templates such as `{file}_{name}`.
 - Live file count, progress bar, and a color-coded result log. Settings are
   remembered between sessions.
 
@@ -42,12 +45,28 @@ Fill in the dock and press **Convert**:
 - **Scan recursively** — also scan sub-folders. The count below shows how many
   files will be converted.
 - **File types** — which extensions to include (`.fbx`, `.glb`, `.gltf`).
+- **Name template** — name of each scene and MeshLibrary item. Tokens: `{name}`
+  (mesh node name), `{file}` (source file name), `{folder}` (source file's
+  folder), `{index}` (mesh number within its file). Default `{name}`. If two
+  meshes end up with the same name, only the first is kept and a warning tells
+  you to add `{file}` or `{index}`.
 - **Scene root** — `MeshInstance3D` (collision nested in a `StaticBody3D`) or
   `StaticBody3D` (mesh and collision as children).
 - **Add collision** — generate collision for each mesh.
   - **Collision type** — `Trimesh` (exact concave) or `Convex` (hull).
   - **Collision layer / mask** — physics layers of the generated `StaticBody3D`
     (names come from *Project Settings → Layer Names → 3D Physics*).
+- **Materials → Storage**
+  - `Keep in each scene` *(default)* — every scene embeds its own copy.
+  - `Shared folder` — each material is stored once as `<Material name>.tres` in
+    the **Materials folder** and all scenes point to it. If the file already
+    exists it is used as is (it is never overwritten), so you can tune shared
+    materials — or drop in your own `Stone.tres` — and re-run safely.
+- **Material map (optional)** — a `MeshToSceneMaterialMap` resource that swaps
+  source materials by name; it wins over the shared folder. **Create / fill map
+  from source** writes every material name found in the source files into the
+  map and opens it in the Inspector, so you only assign the replacements.
+  Entries left empty keep the original material.
 - **Output folder** — where scenes are saved (required).
 - **Output layout** — `Mirror source folders` or `Flatten into one folder`.
 - **Existing scenes** — what to do when a scene already exists:
