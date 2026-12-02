@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 — unreleased
+## 2.0.0 — 2026-12-02
 
 A large update: Mesh to Scene now keeps a whole kit in sync as its models
 change, and covers collision, LODs, materials and animated models.
