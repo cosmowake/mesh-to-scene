@@ -4,17 +4,30 @@ A Godot 4 editor plugin that turns a folder of models — a whole modular kit �
 into ready-to-use scenes and a GridMap MeshLibrary in one pass, and keeps them
 up to date when the models change.
 
+**New in 2.0:** safe re-runs that keep your edits, collision from the model,
+LODs, animated models, shared materials, presets and a reworked dock — see the
+[changelog](CHANGELOG.md).
+
 ![Mesh to Scene: .glb files become ready-to-use scenes, painted into a GridMap level](media/cover.png)
 
 ### From .glb files to scenes and a GridMap
+
+Point the dock at a kit, check the preview, press Convert: one scene per model
+with its collision, plus a MeshLibrary you can paint with straight away.
 
 ![A folder of .glb models is converted into one scene per model with collision, then painted into a town with the generated MeshLibrary](media/glb_full.gif)
 
 ### Just scenes, no MeshLibrary
 
+Not making a GridMap game? Turn the library off and use the scenes like any
+other scene.
+
 ![The same conversion without a MeshLibrary; the new scenes are dropped into a level like any scene](media/scenes_only.gif)
 
 ### Your edits survive a re-run
+
+Add lights, scripts or extra nodes to a generated scene. When the models
+change, convert again: the mesh and collision update, your additions stay.
 
 ![A light added to a generated scene stays after the kit is converted again](media/rerun_full.gif)
 
