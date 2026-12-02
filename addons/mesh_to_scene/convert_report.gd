@@ -25,6 +25,9 @@ var cancelled := false
 ## Advice on GridMap cell size and centring, from the library items' sizes.
 var grid_hint := ""
 
+## Suggestions for faster or better runs (shown as info, not warnings).
+var tips: PackedStringArray = []
+
 ## Scenes that got an occluder (generated or from the model).
 var occluders_added := 0
 

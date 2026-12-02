@@ -771,6 +771,8 @@ func _format_plan(plan: Dictionary, options: MeshToSceneOptions) -> String:
 		if plan["library_kept"] > 0:
 			library += " · %d kept" % plan["library_kept"]
 		lines.append("Library: " + library)
+	if plan.get("format_duplicates", 0) > 0:
+		lines.append("[color=%s]⚠ %d model(s) are here in several formats (e.g. %s) and would be converted once per format — keep one format ticked under Source.[/color]" % [COLOR_WARN, plan["format_duplicates"], (plan["format_duplicate_examples"] as Array)[0]])
 	if plan["duplicates"] > 0:
 		lines.append("[color=%s]⚠ %d mesh(es) share a scene name with another — add {file} or {index} to the name.[/color]" % [COLOR_WARN, plan["duplicates"]])
 	if plan["conflicts"] > 0:
@@ -1202,6 +1204,8 @@ func _show_report(report: MeshToSceneReport, header := "") -> void:
 			lines.append("Navigation meshes: %d" % report.navigation_baked)
 		if not report.grid_hint.is_empty():
 			lines.append("[color=%s]ⓘ %s[/color]" % [COLOR_INFO, report.grid_hint])
+	for tip in report.tips:
+		lines.append("[color=%s]ⓘ %s[/color]" % [COLOR_INFO, tip])
 	for w in report.warnings:
 		lines.append("[color=%s]⚠ %s[/color]" % [COLOR_WARN, w])
 	for e in report.errors:

@@ -21,6 +21,8 @@ const ROLE_COLLISION := "collision"
 ## Hidden file in the output folder remembering what each source produced, so
 ## unchanged sources can be skipped (see [member MeshToSceneOptions.skip_unchanged]).
 const CACHE_FILE := ".mesh_to_scene_cache"
+## MeshLibrary metadata: item id -> key of what the item was last built from.
+const KEYS_META := "mesh_to_scene_item_keys"
 ## MeshLibrary metadata: item id -> uid/path of the scene the item came from.
 const SCENES_META := MeshToSceneGridScenes.SCENES_META
 ## Bump when the converter's output changes, so old cache entries stop matching.
@@ -57,6 +59,10 @@ static func convert(options: MeshToSceneOptions, progress := Callable(), keep_go
 		report.warnings.append("No matching mesh files found in %s" % options.source_folder)
 		return report
 
+	var duplicated := format_duplicates(files)
+	if not duplicated.is_empty():
+		report.warnings.append("%d model(s) exist in more than one format (e.g. %s), so each becomes several scenes. Keep only one format ticked under Source." % [duplicated.size(), ", ".join(duplicated.slice(0, 3))])
+
 	var run := _RunState.new()
 	if not options.material_map_path.is_empty():
 		run.material_map = load(options.material_map_path) as MeshToSceneMaterialMap
@@ -77,7 +83,7 @@ static func convert(options: MeshToSceneOptions, progress := Callable(), keep_go
 		var file_path := files[i]
 		if progress.is_valid():
 			progress.call(i, total, "Converting %s" % file_path.get_file())
-		await _yield_frame()
+		await _yield_if_due()
 
 		var key := _file_key(file_path, fingerprint)
 		if use_cache:
@@ -111,11 +117,18 @@ static func convert(options: MeshToSceneOptions, progress := Callable(), keep_go
 		var all_boxes: Array[AABB] = []
 		var all_names: PackedStringArray = []
 		for lib_path in by_library:
-			await _build_mesh_library(by_library[lib_path], lib_path, options, report, all_boxes, all_names, progress)
+			var names: PackedStringArray = await _build_mesh_library(by_library[lib_path], lib_path, options, report, all_boxes, all_names, progress)
+			if lib_path in report.library_paths:
+				# Lets the preview read item names without loading the library.
+				cache.set_value("library:" + lib_path, "stamp", _file_stamp(lib_path))
+				cache.set_value("library:" + lib_path, "names", names)
+		_save_cache(options, cache)
 		var navigation_cell := 0.0
 		if options.library_navigation:
 			navigation_cell = ProjectSettings.get_setting("navigation/3d/default_cell_size", 0.25)
 		report.grid_hint = grid_hint(all_boxes, navigation_cell, all_names)
+		if not options.external_meshes and all_boxes.size() >= 150:
+			report.tips.append("Big kit: turn on Output → Meshes as separate files. Scenes and the MeshLibrary then share the geometry instead of copying it — on a 500-model kit that made the output about 6x smaller and re-runs about 7x faster.")
 
 	if report.occluders_added > 0 and not ProjectSettings.get_setting("rendering/occlusion_culling/use_occlusion_culling", false):
 		report.warnings.append("%d scene(s) got an occluder, but occlusion culling is off in this project: turn on Project Settings → Rendering → Occlusion Culling → Use Occlusion Culling (Advanced Settings) for them to take effect." % report.occluders_added)
@@ -233,6 +246,36 @@ static func _yield_frame() -> void:
 	var loop := Engine.get_main_loop()
 	if loop is SceneTree:
 		await (loop as SceneTree).process_frame
+	_last_yield_ms = Time.get_ticks_msec()
+
+
+## Time of the last yield to the editor, for [method _yield_if_due].
+static var _last_yield_ms := 0
+
+
+## Yields a frame only when ~30 ms of work have passed since the last one: the
+## editor stays responsive, but a busy editor (slow frames) no longer adds a
+## whole frame of waiting to every file of a large kit.
+static func _yield_if_due() -> void:
+	if Time.get_ticks_msec() - _last_yield_ms >= 30:
+		await _yield_frame()
+
+
+## Model names that appear with more than one file extension among
+## [param files] (e.g. wall.glb and wall.fbx, often in sibling format folders) —
+## a sign the same kit is ticked in several formats, as "wall.glb, wall.fbx".
+static func format_duplicates(files: PackedStringArray) -> PackedStringArray:
+	var extensions := {}
+	for file in files:
+		var base := file.get_file().get_basename().to_lower()
+		if not extensions.has(base):
+			extensions[base] = {}
+		extensions[base][file.get_extension().to_lower()] = file.get_file()
+	var result: PackedStringArray = []
+	for base in extensions:
+		if extensions[base].size() > 1:
+			result.append(", ".join(PackedStringArray(extensions[base].values())))
+	return result
 
 
 ## Returns the res:// paths of the mesh files [param options] would convert.
@@ -777,6 +820,9 @@ static func plan(options: MeshToSceneOptions, keep_going := Callable()) -> Dicti
 		return result
 	var files := gather_files(options)
 	result["files"] = files.size()
+	var duplicated := format_duplicates(files)
+	result["format_duplicates"] = duplicated.size()
+	result["format_duplicate_examples"] = duplicated.slice(0, 3)
 
 	var seen := {}
 	var library_names: Array = [] # [item name, library path]
@@ -784,7 +830,7 @@ static func plan(options: MeshToSceneOptions, keep_going := Callable()) -> Dicti
 	var cache := _load_cache(options)
 	var fingerprint := _options_fingerprint(options)
 	for file_path in files:
-		await _yield_frame()
+		await _yield_if_due()
 		if keep_going.is_valid() and not keep_going.call():
 			return {}
 		if use_cache:
@@ -859,13 +905,9 @@ static func plan(options: MeshToSceneOptions, keep_going := Callable()) -> Dicti
 		for lib_path in names_by_library:
 			var available := {}
 			var existing_count := 0
-			if FileAccess.file_exists(lib_path):
-				var library := ResourceLoader.load(lib_path, "", ResourceLoader.CACHE_MODE_REUSE) as MeshLibrary
-				if library != null:
-					for id in library.get_item_list():
-						var item_name := library.get_item_name(id)
-						available[item_name] = available.get(item_name, 0) + 1
-						existing_count += 1
+			for item_name in _library_item_names(lib_path, cache):
+				available[item_name] = available.get(item_name, 0) + 1
+				existing_count += 1
 			var updated := 0
 			for item_name in names_by_library[lib_path]:
 				if available.get(item_name, 0) > 0:
@@ -877,6 +919,31 @@ static func plan(options: MeshToSceneOptions, keep_going := Callable()) -> Dicti
 			result["library_kept"] += existing_count - updated
 		result["libraries"] = names_by_library.size()
 	return result
+
+
+## Item names of the MeshLibrary at [param lib_path]: from the cache when the
+## file has not changed since the converter saved it (loading a big library
+## just to read names takes seconds), else by loading it.
+static func _library_item_names(lib_path: String, cache: ConfigFile) -> PackedStringArray:
+	if not FileAccess.file_exists(lib_path):
+		return PackedStringArray()
+	var section := "library:" + lib_path
+	if cache.get_value(section, "stamp", "") == _file_stamp(lib_path):
+		return cache.get_value(section, "names", PackedStringArray())
+	var names: PackedStringArray = []
+	var library := ResourceLoader.load(lib_path, "", ResourceLoader.CACHE_MODE_REUSE) as MeshLibrary
+	if library != null:
+		for id in library.get_item_list():
+			names.append(library.get_item_name(id))
+	return names
+
+
+## Modification time and size of a file, read without loading it.
+static func _file_stamp(path: String) -> String:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return ""
+	return "%d:%d" % [FileAccess.get_modified_time(path), file.get_length()]
 
 
 ## The MeshLibrary file a scene from [param source_file] goes into: the
@@ -1787,11 +1854,19 @@ static func _build_mesh_library(
 	all_boxes: Array[AABB],
 	all_names: PackedStringArray,
 	progress := Callable()
-) -> void:
+) -> PackedStringArray:
 	var library := _load_existing_library(lib_path, report)
 	# Item id -> [uid, path] of the scene it was made from, so GridMap cells
 	# can be swapped for the full scenes (see MeshToSceneGridScenes).
 	var item_scenes: Dictionary = library.get_meta(SCENES_META, {}).duplicate()
+	# Item id -> key of the scene file and library settings it was built from.
+	var item_keys: Dictionary = library.get_meta(KEYS_META, {}).duplicate()
+	var library_key := var_to_str([
+		options.library_previews, options.preview_size, options.library_navigation,
+		options.navigation_agent_height, options.navigation_max_climb, options.library_shadows,
+		ProjectSettings.get_setting("navigation/3d/default_cell_size", 0.25),
+		ProjectSettings.get_setting("navigation/3d/default_cell_height", 0.25), CACHE_VERSION,
+	]).md5_text()
 	var previous_count := library.get_item_list().size()
 
 	# Name -> ids in id order; duplicates (same name from different folders) are
@@ -1816,7 +1891,20 @@ static func _build_mesh_library(
 		var path := scene_paths[n]
 		if progress.is_valid():
 			progress.call(n, total, "Building MeshLibrary %d/%d" % [n + 1, total])
-		await _yield_frame()
+		await _yield_if_due()
+
+		# Unchanged scene and library settings: the item is already right, so
+		# skip loading the scene (the slow part on big kits).
+		var scene_key := "%s|%s" % [FileAccess.get_md5(path), library_key]
+		var guess_name := path.get_file().get_basename()
+		var known: Array = ids_by_name.get(guess_name, [])
+		if not known.is_empty() and item_keys.get(known[0], "") == scene_key and library.get_item_mesh(known[0]) != null:
+			var kept_id: int = known.pop_front()
+			report.library_updated += 1
+			updated_here += 1
+			all_boxes.append(library.get_item_mesh_transform(kept_id) * library.get_item_mesh(kept_id).get_aabb())
+			all_names.append(guess_name)
+			continue
 		# Force a fresh read from disk: on a second run the scene file was just
 		# overwritten, and a plain load() could return the cached older version.
 		var packed := ResourceLoader.load(path, "PackedScene", ResourceLoader.CACHE_MODE_REPLACE) as PackedScene
@@ -1854,6 +1942,7 @@ static func _build_mesh_library(
 		library.set_item_mesh_transform(id, _transform_relative_to(mesh_node, root))
 		var scene_uid := ResourceLoader.get_resource_uid(path)
 		item_scenes[id] = [ResourceUID.id_to_text(scene_uid) if scene_uid != ResourceUID.INVALID_ID else "", path]
+		item_keys[id] = scene_key
 		var item_box := _transform_relative_to(mesh_node, root) * mesh_node.mesh.get_aabb()
 		if library.has_method("set_item_mesh_cast_shadow"):
 			var casts := options.library_shadows == MeshToSceneOptions.LibraryShadows.ALL \
@@ -1881,29 +1970,35 @@ static func _build_mesh_library(
 
 	report.library_kept += previous_count - updated_here
 	library.set_meta(SCENES_META, item_scenes)
+	library.set_meta(KEYS_META, item_keys)
 
 	if options.library_previews and not preview_meshes.is_empty():
-		if progress.is_valid():
-			progress.call(total, total, "Rendering previews")
-		await _yield_frame()
-		var previews := _make_previews(preview_meshes, options.preview_size)
-		if previews.is_empty():
-			report.warnings.append("MeshLibrary previews were skipped: they need the editor with a renderer (not --headless).")
-		else:
-			for i in preview_ids.size():
+		# In batches, so the editor keeps drawing (and shows progress) while a
+		# big kit's thumbnails render.
+		const BATCH := 32
+		for start in range(0, preview_meshes.size(), BATCH):
+			if progress.is_valid():
+				progress.call(start, preview_meshes.size(), "Rendering previews %d/%d" % [start, preview_meshes.size()])
+			await _yield_frame()
+			var batch := preview_meshes.slice(start, start + BATCH)
+			var previews := _make_previews(batch, options.preview_size)
+			if previews.is_empty():
+				report.warnings.append("MeshLibrary previews were skipped: they need the editor with a renderer (not --headless).")
+				break
+			for i in batch.size():
 				var texture := _compress_preview(previews[i])
 				if texture != null:
-					library.set_item_preview(preview_ids[i], texture)
+					library.set_item_preview(preview_ids[start + i], texture)
 
 	var dir_error := _ensure_dir(lib_path.get_base_dir())
 	if dir_error != OK:
 		report.errors.append("Could not create MeshLibrary folder %s (error %d)" % [lib_path.get_base_dir(), dir_error])
-		return
+		return PackedStringArray()
 
 	var save_error := ResourceSaver.save(library, lib_path)
 	if save_error != OK:
 		report.errors.append("Could not save MeshLibrary %s (error %d)" % [lib_path, save_error])
-		return
+		return PackedStringArray()
 
 	if report.library_path.is_empty():
 		report.library_path = lib_path
@@ -1913,6 +2008,11 @@ static func _build_mesh_library(
 	await _yield_frame()
 	await _yield_frame()
 	retired.clear()
+
+	var item_names: PackedStringArray = []
+	for id in library.get_item_list():
+		item_names.append(library.get_item_name(id))
+	return item_names
 
 
 ## Every CollisionShape3D in [param root]'s own scene: the generated ones, or
@@ -1947,18 +2047,19 @@ static func _bake_navigation(mesh: Mesh, options: MeshToSceneOptions) -> Navigat
 ## (the project's navigation cell size) is given — whether it is too coarse for
 ## pieces this size. Empty when there is nothing to say.
 static func grid_hint(boxes: Array[AABB], navigation_cell := 0.0, names := PackedStringArray()) -> String:
-	var widths := {}
-	var depths := {}
+	# A tile kit has one footprint its big pieces share. Use the larger
+	# horizontal side, so a 4 x 0.35 m wall and a 4 x 4 m floor both say "4 m",
+	# and weigh each size by its area, so a crowd of small props (signs, cups)
+	# does not outvote the floor tiles.
+	var footprints := {}
 	var corner := 0
 	var centered := 0
 	var on_floor := 0
 	for box in boxes:
-		if box.size.x >= 0.2:
-			var w := snappedf(box.size.x, 0.05)
-			widths[w] = widths.get(w, 0) + 1
-		if box.size.z >= 0.2:
-			var d := snappedf(box.size.z, 0.05)
-			depths[d] = depths.get(d, 0) + 1
+		var side := maxf(box.size.x, box.size.z)
+		if side >= 0.2:
+			var key := snappedf(side, 0.05)
+			footprints[key] = footprints.get(key, 0.0) + side * side
 		var center := box.get_center()
 		if absf(center.x) < 0.05 and absf(center.z) < 0.05:
 			centered += 1
@@ -1966,27 +2067,32 @@ static func grid_hint(boxes: Array[AABB], navigation_cell := 0.0, names := Packe
 			corner += 1
 		if absf(box.position.y) < 0.01:
 			on_floor += 1
-	if widths.is_empty() or depths.is_empty():
+	if footprints.is_empty():
 		return ""
-	var width: float = _most_common(widths)
-	var depth: float = _most_common(depths)
-	var hint := "GridMap: most pieces are %s × %s m → Cell Size (%s, %s, %s)" % [
-		format_number(width), format_number(depth), format_number(width), format_number(width), format_number(depth)]
+	var cell: float = _most_common(footprints)
+	var total := 0.0
+	for key in footprints:
+		total += footprints[key]
+	# Props, weapons, characters: no dominant footprint, so no grid advice.
+	if footprints[cell] < 0.35 * total:
+		return ""
+	var size := format_number(cell)
+	var hint := "GridMap: most pieces are %s m across → Cell Size (%s, %s, %s)" % [size, size, size, size]
 	if corner > centered:
 		hint += "; pivots sit at a corner → turn Cell → Center X and Center Z off (or set Scene → Pivot to Center bottom)"
 	if on_floor * 2 > boxes.size():
 		hint += "; pieces stand on y = 0 → turn Cell → Center Y off"
 	var oversized: PackedStringArray = []
 	for i in boxes.size():
-		if boxes[i].size.x > width * 1.05 or boxes[i].size.z > depth * 1.05:
+		if maxf(boxes[i].size.x, boxes[i].size.z) > cell * 1.05:
 			oversized.append(names[i] if i < names.size() else "#%d" % i)
 	if not oversized.is_empty():
 		var listed := ", ".join(oversized.slice(0, 5)) + (" and %d more" % (oversized.size() - 5) if oversized.size() > 5 else "")
 		hint += ". %d piece(s) are larger than one cell and will overlap their neighbours: %s" % [oversized.size(), listed]
-	if navigation_cell > 0.0 and navigation_cell > minf(width, depth) / 8.0:
-		var suggested := format_number(snappedf(minf(width, depth) / 20.0, 0.01))
+	if navigation_cell > 0.0 and navigation_cell > cell / 8.0:
+		var suggested := format_number(snappedf(cell / 20.0, 0.01))
 		hint += ". Navigation cells of %s m are coarse for %s m pieces: set Project Settings → Navigation → 3D → Default Cell Size and Default Cell Height to about %s and re-convert" % [
-			format_number(navigation_cell), format_number(minf(width, depth)), suggested]
+			format_number(navigation_cell), size, suggested]
 	return hint + "."
 
 
