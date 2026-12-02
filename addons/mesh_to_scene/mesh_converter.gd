@@ -18,6 +18,21 @@ const ROLE_MESH := "mesh"
 const ROLE_BODY := "body"
 const ROLE_COLLISION := "collision"
 
+## Hidden file in the output folder remembering what each source produced, so
+## unchanged sources can be skipped (see [member MeshToSceneOptions.skip_unchanged]).
+const CACHE_FILE := ".mesh_to_scene_cache"
+## MeshLibrary metadata: item id -> uid/path of the scene the item came from.
+const SCENES_META := MeshToSceneGridScenes.SCENES_META
+## Bump when the converter's output changes, so old cache entries stop matching.
+const CACHE_VERSION := 2
+## Options that do not change what a single source file produces.
+const CACHE_IGNORED_OPTIONS := [
+	"source_folder", "recursive", "extensions", "existing_scenes", "skip_unchanged",
+	"auto_update", "generate_mesh_library", "library_path", "library_file_name",
+	"library_previews", "preview_size", "library_navigation",
+	"navigation_agent_height", "navigation_max_climb",
+]
+
 
 ## Runs a full conversion described by [param options].
 ##
@@ -26,7 +41,10 @@ const ROLE_COLLISION := "collision"
 ##
 ## [param progress] is an optional Callable invoked as
 ## progress.call(done: int, total: int, message: String) so a UI can show a bar.
-static func convert(options: MeshToSceneOptions, progress := Callable()) -> MeshToSceneReport:
+## [param keep_going] (optional) is checked between files; when it returns
+## false the run stops, keeps what it already saved, and leaves the MeshLibrary
+## untouched.
+static func convert(options: MeshToSceneOptions, progress := Callable(), keep_going := Callable()) -> MeshToSceneReport:
 	var report := MeshToSceneReport.new()
 
 	var error := options.validate()
@@ -47,27 +65,149 @@ static func convert(options: MeshToSceneOptions, progress := Callable()) -> Mesh
 			return report
 
 	var total := files.size()
+	var use_cache := _cache_applies(options)
+	var cache := _load_cache(options)
+	var fingerprint := _options_fingerprint(options)
 
 	for i in files.size():
+		if keep_going.is_valid() and not keep_going.call():
+			report.cancelled = true
+			report.warnings.append("Cancelled after %d of %d file(s). Scenes saved so far were kept; the MeshLibrary was not updated." % [i, total])
+			break
 		var file_path := files[i]
 		if progress.is_valid():
 			progress.call(i, total, "Converting %s" % file_path.get_file())
 		await _yield_frame()
+
+		var key := _file_key(file_path, fingerprint)
+		if use_cache:
+			var cached := _cached_scenes(cache, file_path, key)
+			if not cached.is_empty():
+				_reuse_cached(cached, file_path, report, run)
+				continue
+
+		var scenes_before := report.created_scenes.size()
+		var animated_before := report.animated_scenes.size()
+		var errors_before := report.errors.size()
 		_convert_file(file_path, options, report, run)
+		if report.errors.size() == errors_before:
+			cache.set_value(file_path, "key", key)
+			cache.set_value(file_path, "static", report.created_scenes.slice(scenes_before))
+			cache.set_value(file_path, "animated", report.animated_scenes.slice(animated_before))
+		elif cache.has_section(file_path):
+			cache.erase_section(file_path)
+
+	_save_cache(options, cache)
 
 	# Build the library from the scenes that were just created, so it is always a
 	# faithful reflection of them (same meshes, same collision).
-	if options.generate_mesh_library and not report.created_scenes.is_empty():
-		await _build_mesh_library(report.created_scenes, options, report, progress)
+	if options.generate_mesh_library and not report.created_scenes.is_empty() and not report.cancelled:
+		var by_library := {} # library path -> scene paths, in run order
+		for scene_path in report.created_scenes:
+			var lib_path := library_file_for(report.scene_source_files.get(scene_path, ""), options)
+			if not by_library.has(lib_path):
+				by_library[lib_path] = PackedStringArray()
+			by_library[lib_path].append(scene_path)
+		var all_boxes: Array[AABB] = []
+		var all_names: PackedStringArray = []
+		for lib_path in by_library:
+			await _build_mesh_library(by_library[lib_path], lib_path, options, report, all_boxes, all_names, progress)
+		var navigation_cell := 0.0
+		if options.library_navigation:
+			navigation_cell = ProjectSettings.get_setting("navigation/3d/default_cell_size", 0.25)
+		report.grid_hint = grid_hint(all_boxes, navigation_cell, all_names)
+
+	if report.occluders_added > 0 and not ProjectSettings.get_setting("rendering/occlusion_culling/use_occlusion_culling", false):
+		report.warnings.append("%d scene(s) got an occluder, but occlusion culling is off in this project: turn on Project Settings → Rendering → Occlusion Culling → Use Occlusion Culling (Advanced Settings) for them to take effect." % report.occluders_added)
 
 	if not report.kept_root_type.is_empty():
 		report.warnings.append(
-			"%d existing scene(s) keep their current root type instead of the selected one. Use 'Existing scenes: Replace' to rebuild them." % report.kept_root_type.size()
+			"%d existing scene(s) keep their current root type instead of the selected one. Set Output → Existing to Replace to rebuild them." % report.kept_root_type.size()
 		)
 
 	if progress.is_valid():
 		progress.call(1, 1, "Done")
 	return report
+
+
+# --- Skipping unchanged sources ---------------------------------------------
+
+static func _cache_applies(options: MeshToSceneOptions) -> bool:
+	return options.skip_unchanged and options.existing_scenes == MeshToSceneOptions.ExistingScenes.UPDATE
+
+
+static func _load_cache(options: MeshToSceneOptions) -> ConfigFile:
+	var cache := ConfigFile.new()
+	cache.load(options.output_folder.path_join(CACHE_FILE))
+	return cache
+
+
+static func _save_cache(options: MeshToSceneOptions, cache: ConfigFile) -> void:
+	if _ensure_dir(options.output_folder) == OK:
+		cache.save(options.output_folder.path_join(CACHE_FILE))
+
+
+## Hash of every option that affects what one source file turns into.
+static func _options_fingerprint(options: MeshToSceneOptions) -> String:
+	var values := {"version": CACHE_VERSION}
+	for property in options.get_property_list():
+		var name: String = property["name"]
+		if property["usage"] & PROPERTY_USAGE_SCRIPT_VARIABLE and property["usage"] & PROPERTY_USAGE_STORAGE and not name in CACHE_IGNORED_OPTIONS:
+			values[name] = options.get(name)
+	if not options.material_map_path.is_empty():
+		values["material_map"] = FileAccess.get_md5(options.material_map_path)
+	return var_to_str(values).md5_text()
+
+
+## Identity of one source file's conversion: its contents, its import settings
+## and the options fingerprint.
+static func _file_key(file_path: String, fingerprint: String) -> String:
+	var import_md5 := FileAccess.get_md5(file_path + ".import") if FileAccess.file_exists(file_path + ".import") else ""
+	return (FileAccess.get_md5(file_path) + import_md5 + fingerprint).md5_text()
+
+
+## The scenes [param file_path] produced last time, if its key still matches and
+## they all still exist; otherwise an empty Dictionary.
+static func _cached_scenes(cache: ConfigFile, file_path: String, key: String) -> Dictionary:
+	if cache.get_value(file_path, "key", "") != key:
+		return {}
+	var static_scenes: PackedStringArray = cache.get_value(file_path, "static", PackedStringArray())
+	var animated_scenes: PackedStringArray = cache.get_value(file_path, "animated", PackedStringArray())
+	if static_scenes.is_empty() and animated_scenes.is_empty():
+		return {}
+	for path in static_scenes + animated_scenes:
+		if not FileAccess.file_exists(path) or not _dependencies_exist(path):
+			return {}
+	return {"static": static_scenes, "animated": animated_scenes}
+
+
+## True if every file [param path] depends on (mesh files, shared materials,
+## textures…) still exists, so a scene with a deleted dependency is rebuilt.
+static func _dependencies_exist(path: String) -> bool:
+	for dependency in ResourceLoader.get_dependencies(path):
+		# Entries look like "uid://…::Type::res://path" or "res://path::Type".
+		var start := dependency.find("res://")
+		if start < 0:
+			continue
+		var file := dependency.substr(start)
+		var end := file.find("::")
+		if end >= 0:
+			file = file.substr(0, end)
+		if not FileAccess.file_exists(file):
+			return false
+	return true
+
+
+static func _reuse_cached(cached: Dictionary, file_path: String, report: MeshToSceneReport, run: _RunState) -> void:
+	for path in cached["static"]:
+		report.created_scenes.append(path)
+		report.scene_source_files[path] = file_path
+		report.unchanged.append(path)
+		run.scene_sources[path] = file_path.get_file()
+	for path in cached["animated"]:
+		report.animated_scenes.append(path)
+		report.unchanged.append(path)
+		run.scene_sources[path] = file_path.get_file()
 
 
 ## State shared by every file of one run.
@@ -76,8 +216,15 @@ class _RunState:
 	var material_map: MeshToSceneMaterialMap
 	## Material name -> resolved shared material (SHARED_FOLDER mode only).
 	var shared_materials := {}
+	## Material name -> [fingerprint, source file] of the first source material
+	## with that name, to spot different materials sharing one name.
+	var material_sources := {}
+	## Material names already warned about.
+	var material_clashes := {}
 	## Output scene path -> source description, to catch two meshes with one name.
 	var scene_sources := {}
+	## Whether the RigidBody/trimesh warning was already given.
+	var warned_rigid_concave := false
 
 
 ## Yields one idle frame so the caller's UI can repaint. Does nothing when no
@@ -117,6 +264,25 @@ static func _gather_files(folder: String, options: MeshToSceneOptions) -> Packed
 	return result
 
 
+## Loads an imported model as a node tree. Scene formats (.glb, .gltf, .fbx,
+## .dae, .blend) are instanced; formats Godot imports as a single Mesh (.obj by
+## default) are wrapped in a Node3D with one MeshInstance3D named after the
+## file. Returns null if the file cannot be loaded. The caller frees the tree.
+static func _load_source(file_path: String) -> Node:
+	var resource := load(file_path)
+	if resource is PackedScene:
+		return (resource as PackedScene).instantiate()
+	if resource is Mesh:
+		var root := Node3D.new()
+		root.name = file_path.get_file().get_basename()
+		var mesh_node := MeshInstance3D.new()
+		mesh_node.name = root.name
+		mesh_node.mesh = resource
+		root.add_child(mesh_node)
+		return root
+	return null
+
+
 ## Loads one mesh file, extracts every MeshInstance3D, and saves a scene for each.
 static func _convert_file(
 	file_path: String,
@@ -124,12 +290,14 @@ static func _convert_file(
 	report: MeshToSceneReport,
 	run: _RunState
 ) -> void:
-	var packed := load(file_path) as PackedScene
-	if packed == null:
-		report.warnings.append("Could not load as a scene: %s" % file_path)
+	var instance := _load_source(file_path)
+	if instance == null:
+		if file_path.get_extension().to_lower() == "blend":
+			report.warnings.append("Could not load %s: Godot imports .blend files only when Blender is set up (Editor Settings → FileSystem → Import → Blender → Blender Path)." % file_path)
+		else:
+			report.warnings.append("Could not load %s as a model (is it imported?)." % file_path)
 		return
 
-	var instance := packed.instantiate()
 	var mesh_nodes: Array[MeshInstance3D] = []
 	_collect_mesh_instances(instance, mesh_nodes)
 
@@ -145,28 +313,424 @@ static func _convert_file(
 		return
 	if animated:
 		report.warnings.append(
-			"%s is animated (skeleton or AnimationPlayer); meshes are exported as static geometry. Set 'Animated models' to 'Inherited scene' to keep the animation." % file_path.get_file()
+			"%s is animated (skeleton or AnimationPlayer); meshes are exported as static geometry. Set Source → Animated to Inherited to keep the animation." % file_path.get_file()
 		)
 
-	# Each group becomes one scene: a plain mesh on its own, or hand-made LODs
-	# (Name_LOD0, Name_LOD1...) together.
+	var split := _split_collision_meshes(mesh_nodes, options)
+	var groups := _group_mesh_nodes(split[0], options)
+
+	# Bake every visual mesh into the root's space first: collision matching and
+	# pivots work on the baked geometry.
+	var baked: Array = []
+	for group in groups:
+		var meshes: Array[Mesh] = []
+		for mesh_node: MeshInstance3D in group["nodes"]:
+			# Bake the node's transform (the FBX/glTF axis and unit conversion) into
+			# the mesh geometry, so every generated scene and MeshLibrary item can use
+			# an identity transform. GridMap mishandles items whose transform carries
+			# rotation plus non-uniform scale, so keeping items at identity is what
+			# makes the library match the scenes.
+			meshes.append(_bake_mesh(mesh_node.mesh, _transform_relative_to(mesh_node, instance)))
+		baked.append(meshes)
+
+	var authored: Array = []
+	var sockets: Array = []
+	for group in groups:
+		authored.append([])
+		sockets.append([])
+	if options.collision_from_source:
+		_collect_authored_collision(instance, groups, baked, split[1], authored, file_path, report)
+	if options.keep_sockets:
+		_collect_sockets(instance, groups, baked, sockets)
+	var occluders: Array = []
+	for group in groups:
+		occluders.append(null)
+	if options.occluders:
+		_collect_authored_occluders(instance, groups, baked, occluders)
+
+	for index in groups.size():
+		var group: Dictionary = groups[index]
+		var meshes: Array[Mesh] = baked[index]
+		var shapes: Array = authored[index]
+
+		var offset := _pivot_offset(meshes[0].get_aabb(), options.pivot)
+		if offset != Vector3.ZERO:
+			var shift := Transform3D(Basis(), offset)
+			for i in meshes.size():
+				meshes[i] = _bake_mesh(meshes[i], shift)
+			for entry in shapes:
+				entry[1] = shift * (entry[1] as Transform3D)
+
+		for i in meshes.size():
+			_apply_materials(meshes[i], file_path, options, report, run)
+			if options.generate_lods:
+				meshes[i] = _with_generated_lods(meshes[i])
+
+		if shapes.is_empty() and options.add_collision:
+			shapes = generated_shapes(meshes[0], options.collision_type)
+		if options.scene_root == MeshToSceneOptions.SceneRoot.RIGID_BODY:
+			_make_shapes_convex(shapes, report, run)
+
+		var scene_sockets: Array = sockets[index]
+		if offset != Vector3.ZERO:
+			for socket in scene_sockets:
+				socket["transform"] = Transform3D(Basis(), offset) * (socket["transform"] as Transform3D)
+
+		# [occluder, transform], authored in the model or generated, or null.
+		var occluder: Variant = occluders[index]
+		if occluder == null and options.occluders:
+			var generated := make_occluder(meshes[0], options.occluder_min_size)
+			if generated != null:
+				occluder = [generated, Transform3D.IDENTITY]
+		elif occluder != null and offset != Vector3.ZERO:
+			occluder[1] = Transform3D(Basis(), offset) * (occluder[1] as Transform3D)
+		if occluder != null:
+			report.occluders_added += 1
+			# Carried along with the sockets: both are extra nodes placed next
+			# to the mesh (see _sync_socket_nodes / _sync_occluder_node).
+			scene_sockets = scene_sockets.duplicate()
+			scene_sockets.append({"occluder": occluder})
+
+		var scene_name := format_name(options, group["name"], file_path, group["index"])
+		_save_mesh_scene(meshes, shapes, scene_sockets, scene_name, "%s:%s" % [file_path.get_file(), group["name"]], file_path, options, report, run)
+
+	instance.free()
+
+
+# --- Collision authored in the source ---------------------------------------
+
+## Parses collision naming conventions and returns [base name, shape kind] —
+## kind is "convex", "trimesh", "box", "sphere" or "capsule" — or ["", ""] for
+## other names. Prefixes (Unreal style, optional _01 numbering): UCX_Name
+## (convex), UBX_Name (box), USP_Name (sphere), UCP_Name (capsule). Suffixes:
+## Name_col / Name-col / Name_colonly (trimesh), Name_convcol… (convex).
+static func parse_collision_name(node_name: String) -> Array:
+	var prefixed := RegEx.create_from_string("(?i)^(ucx|ubx|usp|ucp)_(.+?)(_\\d+)?$").search(node_name)
+	if prefixed != null:
+		var kind: String = {"ucx": "convex", "ubx": "box", "usp": "sphere", "ucp": "capsule"}[prefixed.get_string(1).to_lower()]
+		return [prefixed.get_string(2), kind]
+	var suffix := RegEx.create_from_string("(?i)^(.+?)[_\\-.](conv)?col(only)?(\\d*)$").search(node_name)
+	if suffix != null:
+		return [suffix.get_string(1), "convex" if not suffix.get_string(2).is_empty() else "trimesh"]
+	return ["", ""]
+
+
+## Splits a file's meshes into visual meshes and collision meshes. A mesh counts
+## as collision only when its name follows a convention (see
+## [method parse_collision_name]) and the mesh it belongs to exists in the file.
+## Returns [visual: Array[MeshInstance3D], collision: Array of {"node", "base", "convex"}].
+static func _split_collision_meshes(mesh_nodes: Array[MeshInstance3D], options: MeshToSceneOptions) -> Array:
+	var visual: Array[MeshInstance3D] = []
+	var collision: Array = []
+	if not options.collision_from_source:
+		return [mesh_nodes, collision]
+	var names := {}
+	for node in mesh_nodes:
+		names[String(node.name)] = true
+		names[split_lod_name(node.name)[0]] = true
+	for node in mesh_nodes:
+		var parsed := parse_collision_name(node.name)
+		if not (parsed[0] as String).is_empty() and names.has(parsed[0]):
+			collision.append({"node": node, "base": parsed[0], "kind": parsed[1]})
+		else:
+			visual.append(node)
+	return [visual, collision]
+
+
+## Fills [param authored][group index] with [shape, transform] pairs from the
+## source: named collision meshes, CollisionShape3D nodes the importer attached
+## to a mesh, and stand-alone bodies (e.g. from -colonly) matched to the mesh
+## whose bounds they overlap most.
+static func _collect_authored_collision(
+	instance: Node,
+	groups: Array[Dictionary],
+	baked: Array,
+	named: Array,
+	authored: Array,
+	file_path: String,
+	report: MeshToSceneReport
+) -> void:
+	var group_of := {} # mesh node or group name -> group index
+	for index in groups.size():
+		group_of[groups[index]["name"]] = index
+		for node in groups[index]["nodes"]:
+			group_of[node] = index
+
+	var used := {} # CollisionShape3D nodes already assigned
+	for entry in named:
+		var node: MeshInstance3D = entry["node"]
+		var index: int = group_of.get(entry["base"], -1)
+		if index < 0:
+			for candidate in groups.size():
+				if split_lod_name(groups[candidate]["name"])[0] == entry["base"]:
+					index = candidate
+		if index < 0:
+			continue
+		var own_shapes := node.find_children("*", "CollisionShape3D", true, false)
+		if not own_shapes.is_empty():
+			# The importer already turned the hint into shapes; use them as made.
+			for shape_node: CollisionShape3D in own_shapes:
+				used[shape_node] = true
+				if shape_node.shape != null:
+					authored[index].append(_shape_entry(shape_node.shape, _transform_relative_to(shape_node, instance)))
+		else:
+			var mesh := _bake_mesh(node.mesh, _transform_relative_to(node, instance))
+			var kind: MeshToSceneOptions.CollisionType = {
+				"trimesh": MeshToSceneOptions.CollisionType.TRIMESH,
+				"convex": MeshToSceneOptions.CollisionType.CONVEX,
+				"box": MeshToSceneOptions.CollisionType.BOX,
+				"sphere": MeshToSceneOptions.CollisionType.SPHERE,
+				"capsule": MeshToSceneOptions.CollisionType.CAPSULE,
+			}[entry["kind"]]
+			authored[index].append_array(generated_shapes(mesh, kind))
+
+	for shape_node: CollisionShape3D in instance.find_children("*", "CollisionShape3D", true, false):
+		if used.has(shape_node) or shape_node.shape == null:
+			continue
+		var xform := _transform_relative_to(shape_node, instance)
+		var index := -1
+		var ancestor := shape_node.get_parent()
+		while ancestor != null and ancestor != instance:
+			if group_of.has(ancestor):
+				index = group_of[ancestor]
+				break
+			ancestor = ancestor.get_parent()
+		if index < 0:
+			index = _best_overlap(xform * shape_node.shape.get_debug_mesh().get_aabb(), baked)
+		if index < 0:
+			report.warnings.append("A collision shape in %s (%s) matches no mesh and was ignored." % [file_path.get_file(), shape_node.get_parent().name])
+			continue
+		authored[index].append(_shape_entry(shape_node.shape, xform))
+
+
+## Index of the group whose LOD0 bounds overlap [param box] the most, or -1.
+static func _best_overlap(box: AABB, baked: Array) -> int:
+	if baked.size() == 1:
+		return 0
+	var best := -1
+	var best_volume := 0.0
+	for index in baked.size():
+		var other: AABB = (baked[index][0] as Mesh).get_aabb()
+		var overlap := box.intersection(other)
+		var volume := overlap.get_volume() if overlap.has_volume() else 0.0
+		if volume > best_volume:
+			best_volume = volume
+			best = index
+	return best
+
+
+## Fills [param sockets][group index] with {"name", "transform"} for every
+## attachment point in the model: empties named SOCKET_Name (the prefix is
+## dropped) and empties parented to a mesh. An empty belongs to the mesh it is
+## parented to, otherwise to the mesh whose bounds contain it (or the nearest).
+static func _collect_sockets(instance: Node, groups: Array[Dictionary], baked: Array, sockets: Array) -> void:
+	var group_of := {}
+	for index in groups.size():
+		for node in groups[index]["nodes"]:
+			group_of[node] = index
+	var prefix := RegEx.create_from_string("(?i)^socket[_\\-.]?(.+)$")
+
+	for node in instance.find_children("*", "Node3D", true, false):
+		# Only plain empties: no meshes, bodies, skeletons, cameras or lights.
+		if node.get_class() not in ["Node3D", "Marker3D"] or not node.find_children("*", "MeshInstance3D", true, false).is_empty():
+			continue
+		var named := prefix.search(node.name)
+		var index := -1
+		var ancestor := node.get_parent()
+		while ancestor != null and ancestor != instance:
+			if group_of.has(ancestor):
+				index = group_of[ancestor]
+				break
+			ancestor = ancestor.get_parent()
+		if named == null and index < 0:
+			continue # an ordinary grouping node, not an attachment point
+		var xform := _transform_relative_to(node, instance)
+		if index < 0:
+			index = _group_at(xform.origin, baked)
+		if index < 0:
+			continue
+		var socket_name: String = named.get_string(1) if named != null else String(node.name)
+		sockets[index].append({"name": socket_name, "transform": xform})
+
+
+## Fills [param occluders][group index] with [occluder, transform] for every
+## OccluderInstance3D the importer made from -occ / -occonly hints, matched to
+## the mesh it is parented to or overlaps most. Several per mesh are merged.
+static func _collect_authored_occluders(instance: Node, groups: Array[Dictionary], baked: Array, occluders: Array) -> void:
+	var group_of := {}
+	for index in groups.size():
+		for node in groups[index]["nodes"]:
+			group_of[node] = index
+	for node: OccluderInstance3D in instance.find_children("*", "OccluderInstance3D", true, false):
+		if node.occluder == null or node.occluder.get_vertices().is_empty():
+			continue
+		var xform := _transform_relative_to(node, instance)
+		var vertices := node.occluder.get_vertices()
+		for i in vertices.size():
+			vertices[i] = xform * vertices[i]
+		var index := -1
+		var ancestor := node.get_parent()
+		while ancestor != null and ancestor != instance:
+			if group_of.has(ancestor):
+				index = group_of[ancestor]
+				break
+			ancestor = ancestor.get_parent()
+		if index < 0:
+			var box := AABB(vertices[0], Vector3.ZERO)
+			for vertex in vertices:
+				box = box.expand(vertex)
+			index = _best_overlap(box, baked)
+		if index < 0:
+			continue
+		var indices := node.occluder.get_indices()
+		var occluder := ArrayOccluder3D.new()
+		if occluders[index] != null:
+			# Merge with an occluder already found for this mesh.
+			var previous: ArrayOccluder3D = occluders[index][0]
+			var offset := previous.get_vertices().size()
+			for i in indices.size():
+				indices[i] += offset
+			occluder.set_arrays(previous.get_vertices() + vertices, previous.get_indices() + indices)
+		else:
+			occluder.set_arrays(vertices, indices)
+		occluders[index] = [occluder, Transform3D.IDENTITY]
+
+
+## An occluder built from [param mesh]'s opaque triangles, or null when the
+## mesh is too small (its two largest sides under [param min_size]), flat,
+## sparse (fills under 30% of its bounds — trees, lamp posts, fences hide little
+## for what they cost), or has nothing opaque. Heavy meshes are simplified
+## first. See-through surfaces (any transparency or alpha scissor, or a custom
+## shader) never occlude.
+static func make_occluder(mesh: Mesh, min_size: float) -> ArrayOccluder3D:
+	var box := mesh.get_aabb()
+	var sides := [box.size.x, box.size.y, box.size.z]
+	sides.sort()
+	if sides[1] < min_size or _is_flat(box):
+		return null
+	var vertices := PackedVector3Array()
+	var indices := PackedInt32Array()
+	var full_indices := PackedInt32Array() # unsimplified, to judge solidity
+	for surface in mesh.get_surface_count():
+		if mesh.surface_get_primitive_type(surface) != Mesh.PRIMITIVE_TRIANGLES:
+			continue
+		var material := mesh.surface_get_material(surface)
+		if material != null and not (material is BaseMaterial3D and (material as BaseMaterial3D).transparency == BaseMaterial3D.TRANSPARENCY_DISABLED):
+			continue
+		var arrays := mesh.surface_get_arrays(surface)
+		var surface_vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+		var surface_indices: PackedInt32Array = arrays[Mesh.ARRAY_INDEX] if arrays[Mesh.ARRAY_INDEX] != null else PackedInt32Array(range(surface_vertices.size()))
+		var offset := vertices.size()
+		vertices.append_array(surface_vertices)
+		for index in surface_indices:
+			full_indices.append(index + offset)
+		for index in _simplified_indices(arrays, surface_indices, 1500):
+			indices.append(index + offset)
+	if indices.is_empty() or solidity(vertices, full_indices, box) < 0.3:
+		return null
+	var occluder := ArrayOccluder3D.new()
+	occluder.set_arrays(vertices, indices)
+	return occluder
+
+
+## How much of [param box] the triangles enclose (0…1): their signed volume,
+## measured from the bottom centre of the box so an open bottom (common for
+## level pieces) adds nothing, divided by the box volume.
+static func solidity(vertices: PackedVector3Array, indices: PackedInt32Array, box: AABB) -> float:
+	if box.get_volume() <= 0.0:
+		return 0.0
+	var origin := Vector3(box.get_center().x, box.position.y, box.get_center().z)
+	var volume := 0.0
+	for i in range(0, indices.size() - 2, 3):
+		var a := vertices[indices[i]] - origin
+		var b := vertices[indices[i + 1]] - origin
+		var c := vertices[indices[i + 2]] - origin
+		volume += a.dot(b.cross(c)) / 6.0
+	return clampf(absf(volume) / box.get_volume(), 0.0, 1.0)
+
+
+## The indices of a coarser version of a surface when it has more than
+## [param max_indices]: the most detailed generated LOD that fits.
+static func _simplified_indices(arrays: Array, indices: PackedInt32Array, max_indices: int) -> PackedInt32Array:
+	if indices.size() <= max_indices or arrays[Mesh.ARRAY_NORMAL] == null:
+		return indices
+	var importer := ImporterMesh.new()
+	importer.add_surface(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	importer.generate_lods(60.0, 25.0, [])
+	var best := indices
+	for lod in importer.get_surface_lod_count(0):
+		var candidate := importer.get_surface_lod_indices(0, lod)
+		if candidate.size() <= max_indices and candidate.size() >= 3:
+			return candidate
+		best = candidate
+	return best
+
+
+## Index of the group whose LOD0 bounds contain [param point] (the smallest if
+## several do), else the one whose centre is nearest; -1 if there are none.
+static func _group_at(point: Vector3, baked: Array) -> int:
+	var best := -1
+	var best_volume := INF
+	for index in baked.size():
+		var box: AABB = (baked[index][0] as Mesh).get_aabb().grow(0.01)
+		if box.has_point(point) and box.get_volume() < best_volume:
+			best_volume = box.get_volume()
+			best = index
+	if best >= 0:
+		return best
+	var best_distance := INF
+	for index in baked.size():
+		var distance := point.distance_to((baked[index][0] as Mesh).get_aabb().get_center())
+		if distance < best_distance:
+			best_distance = distance
+			best = index
+	return best
+
+
+## [shape, transform] for a source shape at [param xform]. Polygon shapes get the
+## transform baked into their points (so scaled sources stay correct); primitive
+## shapes keep it on the node.
+static func _shape_entry(shape: Shape3D, xform: Transform3D) -> Array:
+	if shape is ConcavePolygonShape3D:
+		var faces := (shape as ConcavePolygonShape3D).get_faces()
+		for i in faces.size():
+			faces[i] = xform * faces[i]
+		var concave := ConcavePolygonShape3D.new()
+		concave.set_faces(faces)
+		return [concave, Transform3D.IDENTITY]
+	if shape is ConvexPolygonShape3D:
+		var points := (shape as ConvexPolygonShape3D).points
+		for i in points.size():
+			points[i] = xform * points[i]
+		var convex := ConvexPolygonShape3D.new()
+		convex.points = points
+		return [convex, Transform3D.IDENTITY]
+	return [shape.duplicate(), xform]
+
+
+## Translation that moves [param box] so the pivot ends up where [param mode] wants it.
+static func _pivot_offset(box: AABB, mode: MeshToSceneOptions.PivotMode) -> Vector3:
+	match mode:
+		MeshToSceneOptions.PivotMode.BOTTOM_CENTER:
+			var center := box.get_center()
+			return -Vector3(center.x, box.position.y, center.z)
+		MeshToSceneOptions.PivotMode.CENTER:
+			return -box.get_center()
+	return Vector3.ZERO
+
+
+## Groups the meshes of one file into the scenes they become: each plain mesh
+## on its own, hand-made LODs (Name_LOD0, Name_LOD1...) together. Returns
+## [{"name": base name, "index": position of the first mesh in the file,
+## "nodes": Array of MeshInstance3D ordered LOD0 first}]. Shared by
+## [method convert] and [method plan] so the two always agree.
+static func _group_mesh_nodes(mesh_nodes: Array[MeshInstance3D], options: MeshToSceneOptions) -> Array[Dictionary]:
 	var groups: Array[Dictionary] = []
 	var group_by_base := {}
 	for index in mesh_nodes.size():
 		var mesh_node := mesh_nodes[index]
 		if mesh_node.mesh == null:
 			continue
-		# Bake the node's transform (the FBX/glTF axis and unit conversion) into
-		# the mesh geometry, so every generated scene and MeshLibrary item can use
-		# an identity transform. GridMap mishandles items whose transform carries
-		# rotation plus non-uniform scale, so keeping items at identity is what
-		# makes the library match the scenes.
-		var xform := _transform_relative_to(mesh_node, instance)
-		var baked := _bake_mesh(mesh_node.mesh, xform)
-		_apply_materials(baked, file_path, options, report, run)
-		if options.generate_lods:
-			baked = _with_generated_lods(baked)
-
 		var base_name := String(mesh_node.name)
 		var level := -1
 		if options.handmade_lods:
@@ -174,9 +738,9 @@ static func _convert_file(
 			base_name = parts[0]
 			level = parts[1]
 		if level >= 0 and group_by_base.has(base_name):
-			group_by_base[base_name]["levels"][level] = baked
+			group_by_base[base_name]["levels"][level] = mesh_node
 			continue
-		var group := {"name": base_name, "index": index, "levels": {maxi(level, 0): baked}}
+		var group := {"name": base_name, "index": index, "levels": {maxi(level, 0): mesh_node}}
 		groups.append(group)
 		if level >= 0:
 			group_by_base[base_name] = group
@@ -184,13 +748,149 @@ static func _convert_file(
 	for group in groups:
 		var levels: Array = group["levels"].keys()
 		levels.sort()
-		var meshes: Array[Mesh] = []
+		var nodes: Array = []
 		for level in levels:
-			meshes.append(group["levels"][level])
-		var scene_name := format_name(options, group["name"], file_path, group["index"])
-		_save_mesh_scene(meshes, scene_name, "%s:%s" % [file_path.get_file(), group["name"]], file_path, options, report, run)
+			nodes.append(group["levels"][level])
+		group["nodes"] = nodes
+		group.erase("levels")
+	return groups
 
-	instance.free()
+
+## Works out what [method convert] would do with [param options] without
+## writing anything, for a preview before converting. A coroutine like convert;
+## it stops early and returns an empty Dictionary as soon as [param keep_going]
+## (if valid) returns false, so a UI can drop outdated previews.
+##
+## Returns counts: "files", "no_mesh", "new", "update", "replace", "skip"
+## (static scenes), "animated_new", "animated_kept", "animated_replace",
+## "animated_skip", "conflicts" (existing scenes an animated file would not
+## touch), "duplicates" (scenes more than one mesh maps to), and when a library
+## is generated "library_new", "library_updated", "library_kept".
+static func plan(options: MeshToSceneOptions, keep_going := Callable()) -> Dictionary:
+	var result := {
+		"files": 0, "no_mesh": 0, "new": 0, "update": 0, "replace": 0, "skip": 0,
+		"animated_new": 0, "animated_kept": 0, "animated_replace": 0, "animated_skip": 0,
+		"conflicts": 0, "duplicates": 0, "unchanged": 0,
+		"library_new": 0, "library_updated": 0, "library_kept": 0,
+	}
+	if options.source_folder.is_empty() or not DirAccess.dir_exists_absolute(options.source_folder):
+		return result
+	var files := gather_files(options)
+	result["files"] = files.size()
+
+	var seen := {}
+	var library_names: Array = [] # [item name, library path]
+	var use_cache := _cache_applies(options)
+	var cache := _load_cache(options)
+	var fingerprint := _options_fingerprint(options)
+	for file_path in files:
+		await _yield_frame()
+		if keep_going.is_valid() and not keep_going.call():
+			return {}
+		if use_cache:
+			var cached := _cached_scenes(cache, file_path, _file_key(file_path, fingerprint))
+			if not cached.is_empty():
+				for path in cached["static"] + cached["animated"]:
+					seen[path] = true
+					result["unchanged"] += 1
+				for path in cached["static"]:
+					library_names.append([(path as String).get_file().get_basename(), library_file_for(file_path, options)])
+				continue
+		var instance := _load_source(file_path)
+		if instance == null:
+			continue
+		var mesh_nodes: Array[MeshInstance3D] = []
+		_collect_mesh_instances(instance, mesh_nodes)
+		if mesh_nodes.is_empty():
+			result["no_mesh"] += 1
+			instance.free()
+			continue
+
+		var animated := _has_skeleton(instance) or _has_animation_player(instance)
+		if animated and options.animated_mode == MeshToSceneOptions.AnimatedMode.INHERITED_SCENE:
+			var scene_name := format_name(options, file_path.get_file().get_basename(), file_path, 0)
+			var path := _output_dir_for(file_path, options).path_join("%s.tscn" % scene_name)
+			if seen.has(path):
+				result["duplicates"] += 1
+			else:
+				seen[path] = true
+				if not FileAccess.file_exists(path):
+					result["animated_new"] += 1
+				else:
+					match options.existing_scenes:
+						MeshToSceneOptions.ExistingScenes.SKIP:
+							result["animated_skip"] += 1
+						MeshToSceneOptions.ExistingScenes.REPLACE:
+							result["animated_replace"] += 1
+						_:
+							if _inherits_from(path, file_path):
+								result["animated_kept"] += 1
+							else:
+								result["conflicts"] += 1
+			instance.free()
+			continue
+
+		for group in _group_mesh_nodes(_split_collision_meshes(mesh_nodes, options)[0], options):
+			var scene_name := format_name(options, group["name"], file_path, group["index"])
+			var path := _output_dir_for(file_path, options).path_join("%s.tscn" % scene_name)
+			if seen.has(path):
+				result["duplicates"] += 1
+				continue
+			seen[path] = true
+			library_names.append([scene_name, library_file_for(file_path, options)])
+			if not FileAccess.file_exists(path):
+				result["new"] += 1
+			else:
+				match options.existing_scenes:
+					MeshToSceneOptions.ExistingScenes.SKIP:
+						result["skip"] += 1
+					MeshToSceneOptions.ExistingScenes.REPLACE:
+						result["replace"] += 1
+					_:
+						result["update"] += 1
+		instance.free()
+
+	if options.generate_mesh_library:
+		var names_by_library := {}
+		for entry in library_names:
+			if not names_by_library.has(entry[1]):
+				names_by_library[entry[1]] = []
+			names_by_library[entry[1]].append(entry[0])
+		for lib_path in names_by_library:
+			var available := {}
+			var existing_count := 0
+			if FileAccess.file_exists(lib_path):
+				var library := ResourceLoader.load(lib_path, "", ResourceLoader.CACHE_MODE_REUSE) as MeshLibrary
+				if library != null:
+					for id in library.get_item_list():
+						var item_name := library.get_item_name(id)
+						available[item_name] = available.get(item_name, 0) + 1
+						existing_count += 1
+			var updated := 0
+			for item_name in names_by_library[lib_path]:
+				if available.get(item_name, 0) > 0:
+					available[item_name] -= 1
+					updated += 1
+				else:
+					result["library_new"] += 1
+			result["library_updated"] += updated
+			result["library_kept"] += existing_count - updated
+		result["libraries"] = names_by_library.size()
+	return result
+
+
+## The MeshLibrary file a scene from [param source_file] goes into: the
+## configured one, or with [member MeshToSceneOptions.library_per_folder] one
+## per source sub-folder (mesh_library_walls.tres, mesh_library_props_small.tres…).
+static func library_file_for(source_file: String, options: MeshToSceneOptions) -> String:
+	var main := options.library_path.path_join(options.library_file_name)
+	if not options.library_per_folder or source_file.is_empty():
+		return main
+	var relative := _relative_path(source_file.get_base_dir(), options.source_folder)
+	if relative.is_empty():
+		return main
+	var suffix := relative.replace("/", "_").validate_filename()
+	return options.library_path.path_join("%s_%s.%s" % [options.library_file_name.get_basename(), suffix, options.library_file_name.get_extension()])
 
 
 ## Depth-first collection of every MeshInstance3D in a node tree.
@@ -266,7 +966,7 @@ static func _save_inherited_scene(
 					report.animated_scenes.append(out_path)
 				else:
 					report.warnings.append(
-						"%s already exists and is not based on %s; it was left untouched. Use 'Existing scenes: Replace' to overwrite it."
+						"%s already exists and is not based on %s; it was left untouched. Set Output → Existing to Replace to overwrite it."
 						% [out_path, source_file.get_file()]
 					)
 				return
@@ -287,6 +987,8 @@ static func _save_inherited_scene(
 	report.animated_scenes.append(out_path)
 	if existed:
 		report.overwritten.append(out_path)
+	else:
+		report.new_scenes.append(out_path)
 
 
 ## Text of a .tscn whose root instances [param source_file]. Keeps the uid of an
@@ -350,6 +1052,12 @@ static func split_lod_name(node_name: String) -> Array:
 ## Returns a copy of [param mesh] with automatically generated LODs, built the
 ## same way Godot's scene importer builds them.
 static func _with_generated_lods(mesh: ArrayMesh) -> ArrayMesh:
+	# LOD generation needs normals (Godot 4.3's generate_lods indexes past the
+	# end on meshes without them). Leave such meshes as they are rather than
+	# inventing normals, which would change how they are lit.
+	for surface in mesh.get_surface_count():
+		if mesh.surface_get_arrays(surface)[Mesh.ARRAY_NORMAL] == null:
+			return mesh
 	var importer := ImporterMesh.new()
 	for surface in mesh.get_surface_count():
 		importer.add_surface(
@@ -369,6 +1077,8 @@ static func _with_generated_lods(mesh: ArrayMesh) -> ArrayMesh:
 ## in [member MeshToSceneReport.created_scenes] so the library can include it.
 static func _save_mesh_scene(
 	meshes: Array[Mesh],
+	shapes: Array,
+	sockets: Array,
 	scene_name: String,
 	source_label: String,
 	source_file: String,
@@ -397,18 +1107,19 @@ static func _save_mesh_scene(
 
 	if existed and options.existing_scenes == MeshToSceneOptions.ExistingScenes.SKIP:
 		report.created_scenes.append(out_path)
+		report.scene_source_files[out_path] = source_file
 		report.skipped_existing.append(out_path)
 		return
 
-	var shape: Shape3D = null
-	if options.add_collision:
-		shape = _make_shape(meshes[0], options.collision_type)
+	if options.external_meshes:
+		if not _externalize_geometry(meshes, shapes, out_dir.path_join("meshes"), scene_name, report):
+			return
 
 	var root: Node = null
 	var updated := false
 	if existed and options.existing_scenes == MeshToSceneOptions.ExistingScenes.UPDATE:
 		root = _load_for_update(out_path)
-		if root != null and _update_scene_tree(root, meshes, shape, options, out_path, report):
+		if root != null and _update_scene_tree(root, meshes, shapes, sockets, options, out_path, report):
 			updated = true
 		else:
 			if root != null:
@@ -417,7 +1128,7 @@ static func _save_mesh_scene(
 			report.warnings.append("%s has no mesh node to update; it was rebuilt." % out_path)
 
 	if root == null:
-		root = _build_scene_tree(meshes, scene_name, shape, options)
+		root = _build_scene_tree(meshes, scene_name, shapes, sockets, options)
 
 	var packed := PackedScene.new()
 	var pack_error := packed.pack(root)
@@ -433,10 +1144,47 @@ static func _save_mesh_scene(
 		return
 
 	report.created_scenes.append(out_path)
+	report.scene_source_files[out_path] = source_file
 	if updated:
 		report.updated.append(out_path)
 	elif existed:
 		report.overwritten.append(out_path)
+	else:
+		report.new_scenes.append(out_path)
+
+
+## Saves [param meshes] (LOD0 first) and the shapes in [param shapes] as binary
+## files in [param folder] — Name.res, Name_lod1.res…, Name_shape.res,
+## Name_shape2.res… — and swaps in the saved resources, so the scene and the
+## library reference them instead of embedding copies. Saving over an existing
+## file keeps its uid, and re-loading with CACHE_MODE_REPLACE updates a copy
+## the editor already uses in place. Returns false on a save error.
+static func _externalize_geometry(meshes: Array[Mesh], shapes: Array, folder: String, scene_name: String, report: MeshToSceneReport) -> bool:
+	var dir_error := _ensure_dir(folder)
+	if dir_error != OK:
+		report.errors.append("Could not create folder %s (error %d)" % [folder, dir_error])
+		return false
+	for i in meshes.size():
+		var path := folder.path_join("%s%s.res" % [scene_name, "" if i == 0 else "_lod%d" % i])
+		var saved := _save_external(meshes[i], path, report)
+		if saved == null:
+			return false
+		meshes[i] = saved
+	for i in shapes.size():
+		var path := folder.path_join("%s_shape%s.res" % [scene_name, "" if i == 0 else str(i + 1)])
+		var saved := _save_external(shapes[i][0], path, report)
+		if saved == null:
+			return false
+		shapes[i][0] = saved
+	return true
+
+
+static func _save_external(resource: Resource, path: String, report: MeshToSceneReport) -> Resource:
+	var error := ResourceSaver.save(resource, path, ResourceSaver.FLAG_COMPRESS)
+	if error != OK:
+		report.errors.append("Could not save %s (error %d)" % [path, error])
+		return null
+	return ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_REPLACE)
 
 
 ## Loads an existing scene for editing, bypassing the cache so the file on disk
@@ -455,7 +1203,8 @@ static func _load_for_update(path: String) -> Node:
 static func _update_scene_tree(
 	root: Node,
 	meshes: Array[Mesh],
-	shape: Shape3D,
+	shapes: Array,
+	sockets: Array,
 	options: MeshToSceneOptions,
 	path: String,
 	report: MeshToSceneReport
@@ -468,43 +1217,129 @@ static func _update_scene_tree(
 	mesh_node.mesh = meshes[0]
 	_sync_lod_nodes(root, mesh_node, meshes, options)
 
-	var wants_body_root := options.scene_root == MeshToSceneOptions.SceneRoot.STATIC_BODY
-	if wants_body_root != (root is StaticBody3D):
+	if root.get_class() != _root_class(options):
 		report.kept_root_type.append(path)
 
-	var body := _find_role(root, ROLE_BODY) as StaticBody3D
-	var collision := _find_role(root, ROLE_COLLISION) as CollisionShape3D
+	_sync_collision_nodes(root, mesh_node, shapes, options)
+	_sync_socket_nodes(root, mesh_node, sockets)
+	return true
 
-	if shape != null:
-		if body == null:
-			if root is StaticBody3D:
-				body = root
-			else:
-				body = StaticBody3D.new()
-				body.name = "StaticBody3D"
-				mesh_node.add_child(body)
-				body.owner = root
-			body.set_meta(META, ROLE_BODY)
-		if collision == null:
-			collision = CollisionShape3D.new()
-			collision.name = "CollisionShape3D"
-			collision.set_meta(META, ROLE_COLLISION)
-			body.add_child(collision)
-			collision.owner = root
-		collision.shape = shape
-	else:
-		if collision != null:
-			collision.get_parent().remove_child(collision)
-			collision.free()
-		if body != null and body != root and body.get_child_count() == 0:
-			body.get_parent().remove_child(body)
-			body.free()
-			body = null
 
+## Creates, updates or removes the generated OccluderInstance3D (role "occluder").
+static func _sync_occluder_node(root: Node, parent: Node, occluder: Variant) -> void:
+	var node := _find_role(root, "occluder") as OccluderInstance3D
+	if occluder == null:
+		if node != null:
+			node.get_parent().remove_child(node)
+			node.free()
+		return
+	if node == null:
+		node = OccluderInstance3D.new()
+		node.name = "Occluder"
+		node.set_meta(META, "occluder")
+		parent.add_child(node)
+		node.owner = root
+	node.occluder = occluder[0]
+	node.transform = occluder[1]
+
+
+## Class name of the root node [member MeshToSceneOptions.scene_root] asks for.
+static func _root_class(options: MeshToSceneOptions) -> String:
+	return ["MeshInstance3D", "StaticBody3D", "RigidBody3D", "AnimatableBody3D", "Area3D"][options.scene_root]
+
+
+## Creates, updates or removes the Marker3D attachment points (roles
+## "socket:Name") to match [param sockets]. They sit next to the mesh, or under
+## it when it is the scene root.
+static func _sync_socket_nodes(root: Node, mesh_node: MeshInstance3D, sockets: Array) -> void:
+	var parent: Node = mesh_node if mesh_node == root else mesh_node.get_parent()
+	var wanted := {}
+	var occluder: Variant = null
+	for socket in sockets:
+		if socket.has("occluder"):
+			occluder = socket["occluder"]
+	_sync_occluder_node(root, parent, occluder)
+	for socket in sockets:
+		if socket.has("occluder"):
+			continue
+		var role := "socket:" + String(socket["name"])
+		wanted[role] = true
+		var marker := _find_role(root, role) as Marker3D
+		if marker == null:
+			marker = Marker3D.new()
+			marker.name = socket["name"]
+			marker.set_meta(META, role)
+			parent.add_child(marker)
+			marker.owner = root
+		marker.transform = socket["transform"]
+	# Remove markers whose socket is gone from the model.
+	for node in root.find_children("*", "Marker3D", true, false):
+		var role: String = node.get_meta(META, "")
+		if node.owner == root and role.begins_with("socket:") and not wanted.has(role):
+			node.get_parent().remove_child(node)
+			node.free()
+
+
+## Role of the [param index]-th collision shape node: "collision", "collision_1"...
+static func _collision_role(index: int) -> String:
+	return ROLE_COLLISION if index == 0 else "%s_%d" % [ROLE_COLLISION, index]
+
+
+## Creates, updates or removes the generated StaticBody3D and its collision
+## shapes so they match [param shapes] ([shape, transform] pairs), and applies
+## the collision layers. The body goes under the mesh unless the root is a body.
+static func _sync_collision_nodes(root: Node, mesh_node: MeshInstance3D, shapes: Array, options: MeshToSceneOptions) -> void:
+	var body := _find_role(root, ROLE_BODY) as CollisionObject3D
+	if not shapes.is_empty() and body == null:
+		if root is CollisionObject3D:
+			body = root
+		else:
+			body = StaticBody3D.new()
+			body.name = "StaticBody3D"
+			mesh_node.add_child(body)
+			body.owner = root
+		body.set_meta(META, ROLE_BODY)
+
+	for index in shapes.size():
+		var role := _collision_role(index)
+		var node := _find_role(root, role) as CollisionShape3D
+		if node == null:
+			node = CollisionShape3D.new()
+			node.name = "CollisionShape3D" if index == 0 else "CollisionShape3D%d" % (index + 1)
+			node.set_meta(META, role)
+			body.add_child(node)
+			node.owner = root
+		node.shape = shapes[index][0]
+		node.transform = shapes[index][1]
+
+	# Drop shapes left over from a run that had more of them.
+	var index := shapes.size()
+	while true:
+		var stale := _find_role(root, _collision_role(index))
+		if stale == null:
+			break
+		stale.get_parent().remove_child(stale)
+		stale.free()
+		index += 1
+
+	if body != null and body != root and body.get_child_count() == 0:
+		body.get_parent().remove_child(body)
+		body.free()
+		body = null
 	if body != null:
 		body.collision_layer = options.collision_layer
 		body.collision_mask = options.collision_mask
-	return true
+		_apply_physics_material(body, options)
+
+
+## Sets (or clears) the physics material override on bodies that have one.
+static func _apply_physics_material(body: CollisionObject3D, options: MeshToSceneOptions) -> void:
+	if not "physics_material_override" in body:
+		return
+	var material: PhysicsMaterial = null
+	if not options.physics_material_path.is_empty():
+		material = load(options.physics_material_path) as PhysicsMaterial
+	body.set("physics_material_override", material)
 
 
 ## Scenes written by version 1.0 carry no markers. Tag the nodes that version
@@ -520,7 +1355,7 @@ static func _adopt_legacy_nodes(root: Node) -> void:
 		collision.set_meta(META, ROLE_COLLISION)
 		if collision.get_parent() is StaticBody3D:
 			collision.get_parent().set_meta(META, ROLE_BODY)
-	if root is StaticBody3D:
+	if root is CollisionObject3D:
 		root.set_meta(META, ROLE_BODY)
 
 
@@ -551,49 +1386,28 @@ static func _first_owned(root: Node, predicate: Callable, node: Node = null) -> 
 static func _build_scene_tree(
 	meshes: Array[Mesh],
 	scene_name: String,
-	shape: Shape3D,
+	shapes: Array,
+	sockets: Array,
 	options: MeshToSceneOptions
 ) -> Node3D:
 	var root: Node3D
-	var mesh := meshes[0]
-	var primary: MeshInstance3D
+	var primary := MeshInstance3D.new()
+	primary.mesh = meshes[0]
+	primary.set_meta(META, ROLE_MESH)
 
 	# The mesh geometry is already baked into world orientation, so every node
 	# below keeps an identity transform.
-	match options.scene_root:
-		MeshToSceneOptions.SceneRoot.MESH_INSTANCE:
-			var mesh_instance := MeshInstance3D.new()
-			mesh_instance.mesh = mesh
-			mesh_instance.name = scene_name
-			mesh_instance.set_meta(META, ROLE_MESH)
-			primary = mesh_instance
-			if shape != null:
-				var body := _new_body("StaticBody3D", options)
-				var collision := CollisionShape3D.new()
-				collision.name = "CollisionShape3D"
-				collision.shape = shape
-				collision.set_meta(META, ROLE_COLLISION)
-				body.add_child(collision)
-				mesh_instance.add_child(body)
-			root = mesh_instance
-
-		MeshToSceneOptions.SceneRoot.STATIC_BODY:
-			var body := _new_body(scene_name, options)
-			var mesh_instance := MeshInstance3D.new()
-			mesh_instance.name = "MeshInstance3D"
-			mesh_instance.mesh = mesh
-			mesh_instance.set_meta(META, ROLE_MESH)
-			primary = mesh_instance
-			body.add_child(mesh_instance)
-			if shape != null:
-				var collision := CollisionShape3D.new()
-				collision.name = "CollisionShape3D"
-				collision.shape = shape
-				collision.set_meta(META, ROLE_COLLISION)
-				body.add_child(collision)
-			root = body
+	if options.scene_root == MeshToSceneOptions.SceneRoot.MESH_INSTANCE:
+		primary.name = scene_name
+		root = primary
+	else:
+		root = _new_body(scene_name, options)
+		primary.name = "MeshInstance3D"
+		root.add_child(primary)
 
 	_sync_lod_nodes(root, primary, meshes, options)
+	_sync_collision_nodes(root, primary, shapes, options)
+	_sync_socket_nodes(root, primary, sockets)
 	_set_owner_recursive(root, root)
 	return root
 
@@ -645,12 +1459,23 @@ static func _lod_distance(options: MeshToSceneOptions, boundary: int) -> float:
 	return distances[distances.size() - 1] * pow(2.0, boundary - distances.size() + 1)
 
 
-static func _new_body(node_name: String, options: MeshToSceneOptions) -> StaticBody3D:
-	var body := StaticBody3D.new()
+## A new root body of the type [member MeshToSceneOptions.scene_root] asks for.
+static func _new_body(node_name: String, options: MeshToSceneOptions) -> CollisionObject3D:
+	var body: CollisionObject3D
+	match options.scene_root:
+		MeshToSceneOptions.SceneRoot.RIGID_BODY:
+			body = RigidBody3D.new()
+		MeshToSceneOptions.SceneRoot.ANIMATABLE_BODY:
+			body = AnimatableBody3D.new()
+		MeshToSceneOptions.SceneRoot.AREA:
+			body = Area3D.new()
+		_:
+			body = StaticBody3D.new()
 	body.name = node_name
 	body.collision_layer = options.collision_layer
 	body.collision_mask = options.collision_mask
 	body.set_meta(META, ROLE_BODY)
+	_apply_physics_material(body, options)
 	return body
 
 
@@ -660,12 +1485,66 @@ static func _set_owner_recursive(node: Node, owner: Node) -> void:
 		_set_owner_recursive(child, owner)
 
 
-static func _make_shape(mesh: Mesh, type: MeshToSceneOptions.CollisionType) -> Shape3D:
+## Collision for [param mesh] as [shape, transform] pairs. Primitive shapes are
+## fitted to the mesh bounds; MULTI_CONVEX splits the mesh into several hulls.
+static func generated_shapes(mesh: Mesh, type: MeshToSceneOptions.CollisionType) -> Array:
+	var box := mesh.get_aabb()
+	var size := box.size.max(Vector3.ONE * 0.001)
+	var at_center := Transform3D(Basis(), box.get_center())
 	match type:
 		MeshToSceneOptions.CollisionType.CONVEX:
-			return mesh.create_convex_shape()
-		_:
-			return mesh.create_trimesh_shape()
+			return [[mesh.create_convex_shape(), Transform3D.IDENTITY]]
+		MeshToSceneOptions.CollisionType.BOX:
+			var shape := BoxShape3D.new()
+			shape.size = size
+			return [[shape, at_center]]
+		MeshToSceneOptions.CollisionType.SPHERE:
+			var shape := SphereShape3D.new()
+			shape.radius = maxf(size.x, maxf(size.y, size.z)) / 2.0
+			return [[shape, at_center]]
+		MeshToSceneOptions.CollisionType.CAPSULE:
+			var shape := CapsuleShape3D.new()
+			shape.radius = maxf(size.x, size.z) / 2.0
+			shape.height = maxf(size.y, shape.radius * 2.0)
+			return [[shape, at_center]]
+		MeshToSceneOptions.CollisionType.CYLINDER:
+			var shape := CylinderShape3D.new()
+			shape.radius = maxf(size.x, size.z) / 2.0
+			shape.height = size.y
+			return [[shape, at_center]]
+		MeshToSceneOptions.CollisionType.MULTI_CONVEX:
+			return _convex_decomposition(mesh)
+	return [[mesh.create_trimesh_shape(), Transform3D.IDENTITY]]
+
+
+## Splits [param mesh] into up to 16 convex hulls with Godot's decomposition.
+static func _convex_decomposition(mesh: Mesh) -> Array:
+	var helper := MeshInstance3D.new()
+	helper.mesh = mesh
+	var settings := MeshConvexDecompositionSettings.new()
+	settings.max_convex_hulls = 16
+	helper.create_multiple_convex_collisions(settings)
+	var result := []
+	for shape_node: CollisionShape3D in helper.find_children("*", "CollisionShape3D", true, false):
+		if shape_node.shape != null:
+			result.append([shape_node.shape, _transform_relative_to(shape_node, helper)])
+	helper.free()
+	if result.is_empty():
+		result.append([mesh.create_convex_shape(), Transform3D.IDENTITY])
+	return result
+
+
+## A RigidBody3D cannot use concave (trimesh) shapes; swap them for convex hulls
+## of the same geometry and say so once per run.
+static func _make_shapes_convex(shapes: Array, report: MeshToSceneReport, run: _RunState) -> void:
+	for entry in shapes:
+		if entry[0] is ConcavePolygonShape3D:
+			var convex := ConvexPolygonShape3D.new()
+			convex.points = (entry[0] as ConcavePolygonShape3D).get_faces()
+			entry[0] = convex
+			if not run.warned_rigid_concave:
+				run.warned_rigid_concave = true
+				report.warnings.append("RigidBody3D roots cannot use trimesh collision; convex hulls were used instead (pick Box, Capsule… or Multi-convex for a closer fit).")
 
 
 ## Returns a new ArrayMesh with [param xform] baked into its vertices, normals and
@@ -783,9 +1662,43 @@ static func _apply_materials(
 		var material_name := material.resource_name
 		if material_name.is_empty():
 			material_name = "%s_%d" % [source_file.get_file().get_basename(), surface]
+		if options.material_mode == MeshToSceneOptions.MaterialMode.SHARED_FOLDER:
+			_check_material_clash(material, material_name, source_file, report, run)
 		var resolved := _resolve_material(material, material_name, options, report, run)
 		if resolved != material:
 			mesh.surface_set_material(surface, resolved)
+
+
+## Warns (once per name) when two different source materials share a name in
+## one run, since they would end up as the same shared file.
+static func _check_material_clash(material: Material, material_name: String, source_file: String, report: MeshToSceneReport, run: _RunState) -> void:
+	var fingerprint := _material_fingerprint(material)
+	if not run.material_sources.has(material_name):
+		run.material_sources[material_name] = [fingerprint, source_file]
+		return
+	var first: Array = run.material_sources[material_name]
+	if first[0] == fingerprint or run.material_clashes.has(material_name):
+		return
+	run.material_clashes[material_name] = true
+	report.warnings.append(
+		"Materials named \"%s\" differ between %s and %s, but share one file in the materials folder, so both use the first. Rename one of them in the source, or swap it with a material map."
+		% [material_name, (first[1] as String).get_file(), source_file.get_file()]
+	)
+
+
+## What makes two materials look different: type, colour, transparency and the
+## albedo texture's contents (not its path — two kits often ship the same atlas).
+static func _material_fingerprint(material: Material) -> String:
+	if not material is BaseMaterial3D:
+		return "%s:%s" % [material.get_class(), material.resource_path]
+	var base := material as BaseMaterial3D
+	var texture := ""
+	if base.albedo_texture != null:
+		var path := base.albedo_texture.resource_path
+		texture = FileAccess.get_md5(path) if FileAccess.file_exists(path) else path
+		if texture.is_empty():
+			texture = str(base.albedo_texture.get_size())
+	return "%s|%s|%d|%s" % [base.get_class(), base.albedo_color.to_html(), base.transparency, texture]
 
 
 static func _resolve_material(
@@ -835,10 +1748,9 @@ static func _resolve_material(
 static func collect_material_names(options: MeshToSceneOptions) -> PackedStringArray:
 	var names: PackedStringArray = []
 	for file_path in gather_files(options):
-		var packed := load(file_path) as PackedScene
-		if packed == null:
+		var instance := _load_source(file_path)
+		if instance == null:
 			continue
-		var instance := packed.instantiate()
 		var mesh_nodes: Array[MeshInstance3D] = []
 		_collect_mesh_instances(instance, mesh_nodes)
 		for mesh_node in mesh_nodes:
@@ -869,12 +1781,17 @@ static func _sanitize(name: String) -> String:
 ## kept. Items with no scene in this run are left as they are.
 static func _build_mesh_library(
 	scene_paths: PackedStringArray,
+	lib_path: String,
 	options: MeshToSceneOptions,
 	report: MeshToSceneReport,
+	all_boxes: Array[AABB],
+	all_names: PackedStringArray,
 	progress := Callable()
 ) -> void:
-	var lib_path := options.library_path.path_join(options.library_file_name)
 	var library := _load_existing_library(lib_path, report)
+	# Item id -> [uid, path] of the scene it was made from, so GridMap cells
+	# can be swapped for the full scenes (see MeshToSceneGridScenes).
+	var item_scenes: Dictionary = library.get_meta(SCENES_META, {}).duplicate()
 	var previous_count := library.get_item_list().size()
 
 	# Name -> ids in id order; duplicates (same name from different folders) are
@@ -888,6 +1805,11 @@ static func _build_mesh_library(
 
 	var preview_ids: PackedInt32Array = []
 	var preview_meshes: Array[Mesh] = []
+	var updated_here := 0
+	# Resources the library items used before this run. A GridMap in an open
+	# scene rebuilds its octants a frame after the library changes; freeing the
+	# old meshes right away would leave it drawing freed meshes until then.
+	var retired: Array[Resource] = []
 
 	var total := scene_paths.size()
 	for n in total:
@@ -921,25 +1843,44 @@ static func _build_mesh_library(
 		else:
 			id = matches.pop_front()
 			report.library_updated += 1
+			updated_here += 1
+			retired.append(library.get_item_mesh(id))
+			retired.append(library.get_item_navigation_mesh(id))
+			retired.append(library.get_item_preview(id))
 
 		# Geometry is baked at identity in the scenes, but transforms are read
 		# relative to the root so the library stays correct regardless.
 		library.set_item_mesh(id, mesh_node.mesh)
 		library.set_item_mesh_transform(id, _transform_relative_to(mesh_node, root))
+		var scene_uid := ResourceLoader.get_resource_uid(path)
+		item_scenes[id] = [ResourceUID.id_to_text(scene_uid) if scene_uid != ResourceUID.INVALID_ID else "", path]
+		var item_box := _transform_relative_to(mesh_node, root) * mesh_node.mesh.get_aabb()
+		if library.has_method("set_item_mesh_cast_shadow"):
+			var casts := options.library_shadows == MeshToSceneOptions.LibraryShadows.ALL \
+				or (options.library_shadows == MeshToSceneOptions.LibraryShadows.NOT_FLAT and not _is_flat(item_box))
+			library.call("set_item_mesh_cast_shadow", id, RenderingServer.SHADOW_CASTING_SETTING_ON if casts else RenderingServer.SHADOW_CASTING_SETTING_OFF)
 
-		var shape_node := _find_role(root, ROLE_COLLISION) as CollisionShape3D
-		if shape_node == null:
-			shape_node = _first_collision_shape(root)
-		if shape_node != null and shape_node.shape != null:
-			library.set_item_shapes(id, [shape_node.shape, _transform_relative_to(shape_node, root)])
-		else:
-			library.set_item_shapes(id, [])
+		var item_shapes := []
+		for shape_node in _owned_collision_shapes(root):
+			if shape_node.shape != null:
+				item_shapes.append_array([shape_node.shape, _transform_relative_to(shape_node, root)])
+		library.set_item_shapes(id, item_shapes)
+
+		if options.library_navigation:
+			var navigation := _bake_navigation(mesh_node.mesh, options)
+			library.set_item_navigation_mesh(id, navigation)
+			library.set_item_navigation_mesh_transform(id, Transform3D.IDENTITY)
+			if navigation != null:
+				report.navigation_baked += 1
+		all_boxes.append(item_box)
+		all_names.append(item_name)
 
 		preview_ids.append(id)
 		preview_meshes.append(mesh_node.mesh)
 		root.free()
 
-	report.library_kept = previous_count - report.library_updated
+	report.library_kept += previous_count - updated_here
+	library.set_meta(SCENES_META, item_scenes)
 
 	if options.library_previews and not preview_meshes.is_empty():
 		if progress.is_valid():
@@ -954,9 +1895,9 @@ static func _build_mesh_library(
 				if texture != null:
 					library.set_item_preview(preview_ids[i], texture)
 
-	var dir_error := _ensure_dir(options.library_path)
+	var dir_error := _ensure_dir(lib_path.get_base_dir())
 	if dir_error != OK:
-		report.errors.append("Could not create MeshLibrary folder %s (error %d)" % [options.library_path, dir_error])
+		report.errors.append("Could not create MeshLibrary folder %s (error %d)" % [lib_path.get_base_dir(), dir_error])
 		return
 
 	var save_error := ResourceSaver.save(library, lib_path)
@@ -964,14 +1905,119 @@ static func _build_mesh_library(
 		report.errors.append("Could not save MeshLibrary %s (error %d)" % [lib_path, save_error])
 		return
 
-	report.library_path = lib_path
+	if report.library_path.is_empty():
+		report.library_path = lib_path
+	report.library_paths.append(lib_path)
+
+	# Let GridMaps that use the library rebuild before the old meshes go away.
+	await _yield_frame()
+	await _yield_frame()
+	retired.clear()
+
+
+## Every CollisionShape3D in [param root]'s own scene: the generated ones, or
+## for scenes from version 1.0 all of them.
+static func _owned_collision_shapes(root: Node) -> Array[CollisionShape3D]:
+	var result: Array[CollisionShape3D] = []
+	for node in root.find_children("*", "CollisionShape3D", true, false):
+		if node.owner == root:
+			result.append(node)
+	return result
+
+
+## Bakes a navigation mesh over [param mesh] for a GridMap item. The agent
+## radius is 0 so neighbouring tiles' navigation meets at their shared edges;
+## cell size and height follow the project's navigation defaults.
+static func _bake_navigation(mesh: Mesh, options: MeshToSceneOptions) -> NavigationMesh:
+	var navigation := NavigationMesh.new()
+	navigation.cell_size = ProjectSettings.get_setting("navigation/3d/default_cell_size", 0.25)
+	navigation.cell_height = ProjectSettings.get_setting("navigation/3d/default_cell_height", 0.25)
+	navigation.agent_radius = 0.0
+	navigation.agent_height = options.navigation_agent_height
+	navigation.agent_max_climb = options.navigation_max_climb
+	var source := NavigationMeshSourceGeometryData3D.new()
+	source.add_mesh(mesh, Transform3D.IDENTITY)
+	NavigationServer3D.bake_from_source_geometry_data(navigation, source)
+	return navigation if navigation.get_polygon_count() > 0 else null
+
+
+## Suggests GridMap cell settings from the library items' bounds: the most
+## common footprint as Cell Size, and whether Center X/Z and Center Y should be
+## off (pivots at a corner / on the floor), and — when [param navigation_cell]
+## (the project's navigation cell size) is given — whether it is too coarse for
+## pieces this size. Empty when there is nothing to say.
+static func grid_hint(boxes: Array[AABB], navigation_cell := 0.0, names := PackedStringArray()) -> String:
+	var widths := {}
+	var depths := {}
+	var corner := 0
+	var centered := 0
+	var on_floor := 0
+	for box in boxes:
+		if box.size.x >= 0.2:
+			var w := snappedf(box.size.x, 0.05)
+			widths[w] = widths.get(w, 0) + 1
+		if box.size.z >= 0.2:
+			var d := snappedf(box.size.z, 0.05)
+			depths[d] = depths.get(d, 0) + 1
+		var center := box.get_center()
+		if absf(center.x) < 0.05 and absf(center.z) < 0.05:
+			centered += 1
+		elif absf(box.position.x) < 0.01 and absf(box.position.z) < 0.01:
+			corner += 1
+		if absf(box.position.y) < 0.01:
+			on_floor += 1
+	if widths.is_empty() or depths.is_empty():
+		return ""
+	var width: float = _most_common(widths)
+	var depth: float = _most_common(depths)
+	var hint := "GridMap: most pieces are %s × %s m → Cell Size (%s, %s, %s)" % [
+		format_number(width), format_number(depth), format_number(width), format_number(width), format_number(depth)]
+	if corner > centered:
+		hint += "; pivots sit at a corner → turn Cell → Center X and Center Z off (or set Scene → Pivot to Center bottom)"
+	if on_floor * 2 > boxes.size():
+		hint += "; pieces stand on y = 0 → turn Cell → Center Y off"
+	var oversized: PackedStringArray = []
+	for i in boxes.size():
+		if boxes[i].size.x > width * 1.05 or boxes[i].size.z > depth * 1.05:
+			oversized.append(names[i] if i < names.size() else "#%d" % i)
+	if not oversized.is_empty():
+		var listed := ", ".join(oversized.slice(0, 5)) + (" and %d more" % (oversized.size() - 5) if oversized.size() > 5 else "")
+		hint += ". %d piece(s) are larger than one cell and will overlap their neighbours: %s" % [oversized.size(), listed]
+	if navigation_cell > 0.0 and navigation_cell > minf(width, depth) / 8.0:
+		var suggested := format_number(snappedf(minf(width, depth) / 20.0, 0.01))
+		hint += ". Navigation cells of %s m are coarse for %s m pieces: set Project Settings → Navigation → 3D → Default Cell Size and Default Cell Height to about %s and re-convert" % [
+			format_number(navigation_cell), format_number(minf(width, depth)), suggested]
+	return hint + "."
+
+
+## Flat pieces (floors, roads) are much thinner than they are wide.
+static func _is_flat(box: AABB) -> bool:
+	return box.size.y < 0.1 * maxf(box.size.x, box.size.z)
+
+
+## "1", "0.5", "2.25" — at most two decimals, no trailing zeros.
+static func format_number(value: float) -> String:
+	var text := "%.2f" % value
+	return text.rstrip("0").rstrip(".")
+
+
+static func _most_common(counts: Dictionary) -> Variant:
+	var best: Variant = null
+	for key in counts:
+		if best == null or counts[key] > counts[best]:
+			best = key
+	return best
 
 
 ## Returns the MeshLibrary already saved at [param path], or a new one if there is none.
 static func _load_existing_library(path: String, report: MeshToSceneReport) -> MeshLibrary:
 	if not FileAccess.file_exists(path):
 		return MeshLibrary.new()
-	var existing := ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_REPLACE)
+	# REUSE, not REPLACE: if a GridMap in an open scene uses this library we must
+	# edit that very instance through the MeshLibrary API, so the GridMap gets
+	# "changed" and rebuilds. Replacing it underneath leaves the GridMap drawing
+	# meshes that were already freed.
+	var existing := ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_REUSE)
 	if existing is MeshLibrary:
 		return existing
 	report.warnings.append("%s is not a MeshLibrary; it was replaced." % path)

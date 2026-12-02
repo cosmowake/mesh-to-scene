@@ -21,9 +21,19 @@ MeshLibrary in one pass.
 - Safe to re-run: scenes are updated in place (your edits and level instances
   survive) and MeshLibrary items keep their ids, so painted GridMaps stay intact.
 - Collision layer and mask for the generated bodies.
+- Live preview of what a conversion will do, and project presets to share settings.
 - Shared materials folder, material replacement by name, and name templates.
 - Automatic LODs, and hand-made `_LOD0`/`_LOD1` meshes grouped into one scene.
 - Animated models (skeleton + AnimationPlayer) as inherited scenes that keep their animations.
+- Fast re-runs that skip unchanged models, optional auto re-convert on re-import, and Cancel.
+- Optional separate binary mesh files: scenes and the MeshLibrary share geometry instead of copying it.
+- Collision authored in the model (`-col` hints, `UCX_`/`UBX_`/`USP_`/`UCP_`, `_col`)
+  or generated (trimesh, convex, box, sphere, capsule, cylinder, multi-convex);
+  static, rigid, animatable or area roots; attachment points as `Marker3D`.
+- Occluders for big solid pieces, for faster dense levels.
+- `.fbx`, `.glb`, `.gltf`, `.blend`, `.dae` and `.obj` sources.
+- MeshLibraries per sub-folder, per-item shadows, navigation meshes, a cell-size
+  hint, and GridMap tiles turned back into full scenes at runtime or in the editor.
 - Live file count, progress bar, and a color-coded result log. Settings are
   remembered between sessions.
 
@@ -45,22 +55,6 @@ becomes its own scene, named after the mesh node.
 
 See [`addons/mesh_to_scene/README.md`](addons/mesh_to_scene/README.md) for the
 full option reference and tips on using the MeshLibrary with a GridMap.
-
-## Development
-
-The test suite runs inside the Godot editor against a separate testbed project
-(the `tests/` folder is excluded from release archives):
-
-```sh
-GODOT=/path/to/godot TESTBED=/path/to/testbed tests/run.sh --fixtures
-```
-
-The testbed needs `addons/mesh_to_scene` and `tests/` (symlinks to this repo are
-fine), the editor plugin `res://tests/editor_runner/plugin.cfg` enabled, and
-sample models in `assets/khronos/` (from KhronosGroup/glTF-Sample-Assets: Fox,
-CesiumMan, Lantern, ABeautifulGame, BoxAnimated). Synthetic fixtures are
-generated into `assets/synthetic/` by `--fixtures`. Add `--window` to run with a
-renderer (needed for the preview test).
 
 ## License
 
