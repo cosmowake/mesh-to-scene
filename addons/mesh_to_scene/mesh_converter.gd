@@ -10,6 +10,14 @@ extends RefCounted
 ##
 ## The single entry point is [method convert]. Everything else is a helper.
 
+## Metadata key marking the nodes the converter generated, so a re-run can find
+## and refresh them without touching anything the user added. The leading
+## underscore keeps it out of the inspector.
+const META := "_mesh_to_scene"
+const ROLE_MESH := "mesh"
+const ROLE_BODY := "body"
+const ROLE_COLLISION := "collision"
+
 
 ## Runs a full conversion described by [param options].
 ##
@@ -44,6 +52,11 @@ static func convert(options: MeshToSceneOptions, progress := Callable()) -> Mesh
 	# faithful reflection of them (same meshes, same collision).
 	if options.generate_mesh_library and not report.created_scenes.is_empty():
 		await _build_mesh_library(report.created_scenes, options, report, progress)
+
+	if not report.kept_root_type.is_empty():
+		report.warnings.append(
+			"%d existing scene(s) keep their current root type instead of the selected one. Use 'Existing scenes: Replace' to rebuild them." % report.kept_root_type.size()
+		)
 
 	if progress.is_valid():
 		progress.call(1, 1, "Done")
@@ -179,7 +192,8 @@ static func _transform_relative_to(node: Node3D, root: Node) -> Transform3D:
 	return result
 
 
-## Builds and saves a single scene for one mesh, and records an [Entry] for the library.
+## Builds (or refreshes) and saves the scene for one mesh. The path is recorded
+## in [member MeshToSceneReport.created_scenes] so the library can include it.
 static func _save_mesh_scene(
 	mesh: Mesh,
 	node_name: String,
@@ -187,22 +201,39 @@ static func _save_mesh_scene(
 	options: MeshToSceneOptions,
 	report: MeshToSceneReport
 ) -> void:
-	var shape: Shape3D = null
-	if options.add_collision:
-		shape = _make_shape(mesh, options.collision_type)
-
 	var scene_name := _sanitize(node_name)
-	var root := _build_scene_tree(mesh, scene_name, shape, options)
-
 	var out_dir := _output_dir_for(source_file, options)
 	var save_error := _ensure_dir(out_dir)
 	if save_error != OK:
 		report.errors.append("Could not create folder %s (error %d)" % [out_dir, save_error])
-		root.free()
 		return
 
 	var out_path := out_dir.path_join("%s.tscn" % scene_name)
 	var existed := FileAccess.file_exists(out_path)
+
+	if existed and options.existing_scenes == MeshToSceneOptions.ExistingScenes.SKIP:
+		report.created_scenes.append(out_path)
+		report.skipped_existing.append(out_path)
+		return
+
+	var shape: Shape3D = null
+	if options.add_collision:
+		shape = _make_shape(mesh, options.collision_type)
+
+	var root: Node = null
+	var updated := false
+	if existed and options.existing_scenes == MeshToSceneOptions.ExistingScenes.UPDATE:
+		root = _load_for_update(out_path)
+		if root != null and _update_scene_tree(root, mesh, shape, options, out_path, report):
+			updated = true
+		else:
+			if root != null:
+				root.free()
+				root = null
+			report.warnings.append("%s has no mesh node to update; it was rebuilt." % out_path)
+
+	if root == null:
+		root = _build_scene_tree(mesh, scene_name, shape, options)
 
 	var packed := PackedScene.new()
 	var pack_error := packed.pack(root)
@@ -218,8 +249,116 @@ static func _save_mesh_scene(
 		return
 
 	report.created_scenes.append(out_path)
-	if existed:
+	if updated:
+		report.updated.append(out_path)
+	elif existed:
 		report.overwritten.append(out_path)
+
+
+## Loads an existing scene for editing, bypassing the cache so the file on disk
+## (not a stale copy) is what gets updated. Returns null if it cannot be loaded.
+static func _load_for_update(path: String) -> Node:
+	var packed := ResourceLoader.load(path, "PackedScene", ResourceLoader.CACHE_MODE_REPLACE) as PackedScene
+	if packed == null or not packed.can_instantiate():
+		return null
+	# GEN_EDIT_STATE_MAIN keeps instanced sub-scenes as instances when re-packed.
+	return packed.instantiate(PackedScene.GEN_EDIT_STATE_MAIN)
+
+
+## Refreshes the generated nodes of an existing scene in place: swaps in the new
+## mesh, adds/updates/removes the collision and applies the collision layers.
+## Nodes the user added are left alone. Returns false if no mesh node was found.
+static func _update_scene_tree(
+	root: Node,
+	mesh: Mesh,
+	shape: Shape3D,
+	options: MeshToSceneOptions,
+	path: String,
+	report: MeshToSceneReport
+) -> bool:
+	_adopt_legacy_nodes(root)
+
+	var mesh_node := _find_role(root, ROLE_MESH) as MeshInstance3D
+	if mesh_node == null:
+		return false
+	mesh_node.mesh = mesh
+
+	var wants_body_root := options.scene_root == MeshToSceneOptions.SceneRoot.STATIC_BODY
+	if wants_body_root != (root is StaticBody3D):
+		report.kept_root_type.append(path)
+
+	var body := _find_role(root, ROLE_BODY) as StaticBody3D
+	var collision := _find_role(root, ROLE_COLLISION) as CollisionShape3D
+
+	if shape != null:
+		if body == null:
+			if root is StaticBody3D:
+				body = root
+			else:
+				body = StaticBody3D.new()
+				body.name = "StaticBody3D"
+				mesh_node.add_child(body)
+				body.owner = root
+			body.set_meta(META, ROLE_BODY)
+		if collision == null:
+			collision = CollisionShape3D.new()
+			collision.name = "CollisionShape3D"
+			collision.set_meta(META, ROLE_COLLISION)
+			body.add_child(collision)
+			collision.owner = root
+		collision.shape = shape
+	else:
+		if collision != null:
+			collision.get_parent().remove_child(collision)
+			collision.free()
+		if body != null and body != root and body.get_child_count() == 0:
+			body.get_parent().remove_child(body)
+			body.free()
+			body = null
+
+	if body != null:
+		body.collision_layer = options.collision_layer
+		body.collision_mask = options.collision_mask
+	return true
+
+
+## Scenes written by version 1.0 carry no markers. Tag the nodes that version
+## generated (first mesh, first collision shape and its body) so they can be updated.
+static func _adopt_legacy_nodes(root: Node) -> void:
+	if _find_any_role(root):
+		return
+	var mesh_node := _first_owned(root, func(n: Node) -> bool: return n is MeshInstance3D)
+	if mesh_node != null:
+		mesh_node.set_meta(META, ROLE_MESH)
+	var collision := _first_owned(root, func(n: Node) -> bool: return n is CollisionShape3D)
+	if collision != null:
+		collision.set_meta(META, ROLE_COLLISION)
+		if collision.get_parent() is StaticBody3D:
+			collision.get_parent().set_meta(META, ROLE_BODY)
+	if root is StaticBody3D:
+		root.set_meta(META, ROLE_BODY)
+
+
+## First node in [param root]'s own scene (not inside instanced sub-scenes) that has [param role].
+static func _find_role(root: Node, role: String) -> Node:
+	return _first_owned(root, func(n: Node) -> bool: return n.get_meta(META, "") == role)
+
+
+static func _find_any_role(root: Node) -> bool:
+	return _first_owned(root, func(n: Node) -> bool: return n.has_meta(META)) != null
+
+
+## Depth-first search over [param root] and the nodes it owns.
+static func _first_owned(root: Node, predicate: Callable, node: Node = null) -> Node:
+	if node == null:
+		node = root
+	if (node == root or node.owner == root) and predicate.call(node):
+		return node
+	for child in node.get_children():
+		var found := _first_owned(root, predicate, child)
+		if found != null:
+			return found
+	return null
 
 
 ## Creates the node tree for one scene according to the chosen root type.
@@ -239,32 +378,43 @@ static func _build_scene_tree(
 			var mesh_instance := MeshInstance3D.new()
 			mesh_instance.mesh = mesh
 			mesh_instance.name = scene_name
+			mesh_instance.set_meta(META, ROLE_MESH)
 			if shape != null:
-				var body := StaticBody3D.new()
-				body.name = "StaticBody3D"
+				var body := _new_body("StaticBody3D", options)
 				var collision := CollisionShape3D.new()
 				collision.name = "CollisionShape3D"
 				collision.shape = shape
+				collision.set_meta(META, ROLE_COLLISION)
 				body.add_child(collision)
 				mesh_instance.add_child(body)
 			root = mesh_instance
 
 		MeshToSceneOptions.SceneRoot.STATIC_BODY:
-			var body := StaticBody3D.new()
-			body.name = scene_name
+			var body := _new_body(scene_name, options)
 			var mesh_instance := MeshInstance3D.new()
 			mesh_instance.name = "MeshInstance3D"
 			mesh_instance.mesh = mesh
+			mesh_instance.set_meta(META, ROLE_MESH)
 			body.add_child(mesh_instance)
 			if shape != null:
 				var collision := CollisionShape3D.new()
 				collision.name = "CollisionShape3D"
 				collision.shape = shape
+				collision.set_meta(META, ROLE_COLLISION)
 				body.add_child(collision)
 			root = body
 
 	_set_owner_recursive(root, root)
 	return root
+
+
+static func _new_body(node_name: String, options: MeshToSceneOptions) -> StaticBody3D:
+	var body := StaticBody3D.new()
+	body.name = node_name
+	body.collision_layer = options.collision_layer
+	body.collision_mask = options.collision_mask
+	body.set_meta(META, ROLE_BODY)
+	return body
 
 
 static func _set_owner_recursive(node: Node, owner: Node) -> void:
@@ -373,17 +523,35 @@ static func _sanitize(name: String) -> String:
 	return cleaned
 
 
-## Builds a MeshLibrary from the generated scene files and saves it, overwriting
-## any existing file at the target path. Reading the scenes back guarantees the
-## library matches exactly what was created.
+## Builds or updates the MeshLibrary from the generated scene files. Reading the
+## scenes back guarantees the library matches exactly what was saved.
+##
+## An existing library is updated in place: items are matched by name and keep
+## their ids (GridMaps store ids, so renumbering would scramble placed tiles), and
+## per-item settings the converter does not manage (navigation, shadows...) are
+## kept. Items with no scene in this run are left as they are.
 static func _build_mesh_library(
 	scene_paths: PackedStringArray,
 	options: MeshToSceneOptions,
 	report: MeshToSceneReport,
 	progress := Callable()
 ) -> void:
-	var library := MeshLibrary.new()
-	var id := 0
+	var lib_path := options.library_path.path_join(options.library_file_name)
+	var library := _load_existing_library(lib_path, report)
+	var previous_count := library.get_item_list().size()
+
+	# Name -> ids in id order; duplicates (same name from different folders) are
+	# matched in the order they are met, which stays stable between runs.
+	var ids_by_name := {}
+	for existing_id in library.get_item_list():
+		var item_name := library.get_item_name(existing_id)
+		if not ids_by_name.has(item_name):
+			ids_by_name[item_name] = []
+		ids_by_name[item_name].append(existing_id)
+
+	var preview_ids: PackedInt32Array = []
+	var preview_meshes: Array[Mesh] = []
+
 	var total := scene_paths.size()
 	for n in total:
 		var path := scene_paths[n]
@@ -398,34 +566,98 @@ static func _build_mesh_library(
 			continue
 		var root := packed.instantiate()
 
-		var mesh_node := _first_mesh_instance(root)
+		var mesh_node := _find_role(root, ROLE_MESH) as MeshInstance3D
+		if mesh_node == null:
+			mesh_node = _first_mesh_instance(root)
 		if mesh_node == null or mesh_node.mesh == null:
 			root.free()
 			continue
 
-		library.create_item(id)
-		library.set_item_name(id, root.name)
+		var item_name := String(root.name)
+		var id: int
+		var matches: Array = ids_by_name.get(item_name, [])
+		if matches.is_empty():
+			id = library.get_last_unused_item_id()
+			library.create_item(id)
+			library.set_item_name(id, item_name)
+			report.library_added += 1
+		else:
+			id = matches.pop_front()
+			report.library_updated += 1
+
 		# Geometry is baked at identity in the scenes, but transforms are read
 		# relative to the root so the library stays correct regardless.
 		library.set_item_mesh(id, mesh_node.mesh)
 		library.set_item_mesh_transform(id, _transform_relative_to(mesh_node, root))
 
-		var shape_node := _first_collision_shape(root)
+		var shape_node := _find_role(root, ROLE_COLLISION) as CollisionShape3D
+		if shape_node == null:
+			shape_node = _first_collision_shape(root)
 		if shape_node != null and shape_node.shape != null:
 			library.set_item_shapes(id, [shape_node.shape, _transform_relative_to(shape_node, root)])
+		else:
+			library.set_item_shapes(id, [])
 
-		id += 1
+		preview_ids.append(id)
+		preview_meshes.append(mesh_node.mesh)
 		root.free()
+
+	report.library_kept = previous_count - report.library_updated
+
+	if options.library_previews and not preview_meshes.is_empty():
+		if progress.is_valid():
+			progress.call(total, total, "Rendering previews")
+		await _yield_frame()
+		var previews := _make_previews(preview_meshes, options.preview_size)
+		if previews.is_empty():
+			report.warnings.append("MeshLibrary previews were skipped: they need the editor with a renderer (not --headless).")
+		else:
+			for i in preview_ids.size():
+				var texture := _compress_preview(previews[i])
+				if texture != null:
+					library.set_item_preview(preview_ids[i], texture)
 
 	var dir_error := _ensure_dir(options.library_path)
 	if dir_error != OK:
 		report.errors.append("Could not create MeshLibrary folder %s (error %d)" % [options.library_path, dir_error])
 		return
 
-	var lib_path := options.library_path.path_join(options.library_file_name)
 	var save_error := ResourceSaver.save(library, lib_path)
 	if save_error != OK:
 		report.errors.append("Could not save MeshLibrary %s (error %d)" % [lib_path, save_error])
 		return
 
 	report.library_path = lib_path
+
+
+## Returns the MeshLibrary already saved at [param path], or a new one if there is none.
+static func _load_existing_library(path: String, report: MeshToSceneReport) -> MeshLibrary:
+	if not FileAccess.file_exists(path):
+		return MeshLibrary.new()
+	var existing := ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_REPLACE)
+	if existing is MeshLibrary:
+		return existing
+	report.warnings.append("%s is not a MeshLibrary; it was replaced." % path)
+	return MeshLibrary.new()
+
+
+## Renders one thumbnail per mesh with the editor's previewer. Returns an empty
+## array when no renderer is available (headless editor, or outside the editor).
+static func _make_previews(meshes: Array[Mesh], size: int) -> Array:
+	if DisplayServer.get_name() == "headless" or not Engine.has_singleton("EditorInterface"):
+		return []
+	var editor := Engine.get_singleton("EditorInterface")
+	return editor.make_mesh_previews(meshes, size)
+
+
+## Re-packs a preview as a losslessly compressed texture so it is stored as PNG
+## data instead of raw pixels, keeping the library file small.
+static func _compress_preview(texture: Texture2D) -> Texture2D:
+	if texture == null:
+		return null
+	var image := texture.get_image()
+	if image == null or image.is_empty():
+		return null
+	var compressed := PortableCompressedTexture2D.new()
+	compressed.create_from_image(image, PortableCompressedTexture2D.COMPRESSION_MODE_LOSSLESS)
+	return compressed

@@ -25,15 +25,19 @@ var _count_label: Label
 var _collision_check: CheckBox
 var _collision_group: VBoxContainer
 var _collision_type_option: OptionButton
+var _layer_picker: MenuButton
+var _mask_picker: MenuButton
 var _scene_root_option: OptionButton
 
 var _output_edit: LineEdit
 var _layout_option: OptionButton
+var _existing_option: OptionButton
 
 var _gen_library_check: CheckBox
 var _library_group: VBoxContainer
 var _library_path_edit: LineEdit
 var _library_name_edit: LineEdit
+var _previews_check: CheckBox
 
 var _convert_button: Button
 var _progress: ProgressBar
@@ -79,6 +83,12 @@ func _ready() -> void:
 	_collision_type_option = _add_option("Collision type", ["Trimesh (exact)", "Convex (hull)"],
 		"Trimesh: exact concave shape following the geometry — best for static level pieces.\nConvex: simplified convex hull — cheaper, but ignores holes and concave detail.",
 		_collision_group)
+	_layer_picker = _add_layer_picker("Collision layer",
+		"Physics layers the generated StaticBody3D is on.", _collision_group)
+	_mask_picker = _add_layer_picker("Collision mask",
+		"Physics layers the generated StaticBody3D detects.", _collision_group)
+	_set_layer_bits(_layer_picker, 1)
+	_set_layer_bits(_mask_picker, 1)
 
 	_add_separator()
 	_add_heading("Output")
@@ -86,6 +96,8 @@ func _ready() -> void:
 	_output_edit.text_changed.connect(func(_t: String) -> void: _refresh_convert_enabled())
 	_layout_option = _add_option("Output layout", ["Mirror source folders", "Flatten into one folder"],
 		"Mirror: recreate the source sub-folder structure under the output folder.\nFlatten: put every generated scene directly in the output folder.")
+	_existing_option = _add_option("Existing scenes", ["Update (keep my edits)", "Replace", "Skip"],
+		"What to do when a scene with the same name already exists.\nUpdate: refresh the mesh and collision, keep nodes and settings you added. The scene keeps its uid, so instances in your levels stay linked.\nReplace: rebuild the scene from scratch, discarding manual edits.\nSkip: leave it untouched and only create new scenes.")
 
 	_add_separator()
 	_add_heading("MeshLibrary")
@@ -119,7 +131,7 @@ func _ready() -> void:
 
 	_log = RichTextLabel.new()
 	_log.bbcode_enabled = true
-	_log.custom_minimum_size = Vector2(0, 120)
+	_log.custom_minimum_size = Vector2(0, 160) * _editor_scale()
 	_log.selection_enabled = true
 	_log.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	add_child(_log)
@@ -134,15 +146,20 @@ func _ready() -> void:
 
 # --- UI construction helpers ------------------------------------------------
 
+## Editor display scale (2.0 on most HiDPI screens); hard-coded sizes are multiplied by it.
+func _editor_scale() -> float:
+	return EditorInterface.get_editor_scale() if Engine.is_editor_hint() else 1.0
+
+
 func _add_heading(text: String) -> void:
 	# A little breathing room above each section so groups read as distinct.
 	var spacer := Control.new()
-	spacer.custom_minimum_size = Vector2(0, 4)
+	spacer.custom_minimum_size = Vector2(0, 4) * _editor_scale()
 	add_child(spacer)
 
 	var label := Label.new()
 	label.text = text
-	label.add_theme_font_size_override("font_size", 18)
+	label.add_theme_font_size_override("font_size", roundi(18 * _editor_scale()))
 	label.add_theme_color_override("font_color", Color(0.92, 0.94, 1.0))
 	add_child(label)
 
@@ -223,6 +240,57 @@ func _add_file_type_row() -> void:
 	add_child(row)
 
 
+## Adds a labelled drop-down with one checkable entry per physics layer (named
+## after Project Settings > Layer Names) and returns its button. The button text
+## summarizes the selected layers, e.g. "1, 3".
+func _add_layer_picker(label_text: String, tooltip: String, parent: Node) -> MenuButton:
+	var label := Label.new()
+	label.text = label_text
+	label.tooltip_text = tooltip
+	parent.add_child(label)
+
+	var button := MenuButton.new()
+	button.flat = false
+	button.tooltip_text = tooltip
+	button.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	var popup := button.get_popup()
+	popup.hide_on_checkable_item_selection = false
+	for layer in range(1, 33):
+		var layer_name: String = ProjectSettings.get_setting("layer_names/3d_physics/layer_%d" % layer, "")
+		popup.add_check_item("%d%s" % [layer, ("  " + layer_name) if not layer_name.is_empty() else ""], layer - 1)
+	popup.id_pressed.connect(func(id: int) -> void:
+		popup.set_item_checked(id, not popup.is_item_checked(id))
+		_update_layer_text(button))
+	parent.add_child(button)
+	_inputs.append(button)
+	return button
+
+
+func _get_layer_bits(button: MenuButton) -> int:
+	var popup := button.get_popup()
+	var bits := 0
+	for i in popup.item_count:
+		if popup.is_item_checked(i):
+			bits |= 1 << i
+	return bits
+
+
+func _set_layer_bits(button: MenuButton, bits: int) -> void:
+	var popup := button.get_popup()
+	for i in popup.item_count:
+		popup.set_item_checked(i, (bits >> i) & 1 == 1)
+	_update_layer_text(button)
+
+
+func _update_layer_text(button: MenuButton) -> void:
+	var popup := button.get_popup()
+	var layers: PackedStringArray = []
+	for i in popup.item_count:
+		if popup.is_item_checked(i):
+			layers.append(str(i + 1))
+	button.text = ", ".join(layers) if not layers.is_empty() else "None"
+
+
 func _build_library_group() -> void:
 	_library_group = VBoxContainer.new()
 	_library_group.visible = false
@@ -241,6 +309,9 @@ func _build_library_group() -> void:
 	_library_name_edit.tooltip_text = name_label.tooltip_text
 	_library_group.add_child(_library_name_edit)
 	_inputs.append(_library_name_edit)
+
+	_previews_check = _add_check("Generate previews", true,
+		"Render a thumbnail for every item, shown in the GridMap palette.", _library_group)
 
 
 # --- Enable / disable state -------------------------------------------------
@@ -360,8 +431,18 @@ func _on_convert_pressed() -> void:
 	# Godot does not rescan on its own after files are written to disk.
 	if not report.created_scenes.is_empty():
 		EditorInterface.get_resource_filesystem().scan()
+		_reload_open_scenes(report)
 
 	_show_report(report)
+
+
+## Scenes open in the editor still hold the old version; reload the ones this run
+## rewrote so saving them later does not undo the update.
+func _reload_open_scenes(report: MeshToSceneReport) -> void:
+	var rewritten := report.updated + report.overwritten
+	for path in EditorInterface.get_open_scenes():
+		if path in rewritten:
+			EditorInterface.reload_scene_from_path(path)
 
 
 func _on_progress(done: int, total: int, message: String) -> void:
@@ -373,13 +454,18 @@ func _on_progress(done: int, total: int, message: String) -> void:
 
 func _show_report(report: MeshToSceneReport) -> void:
 	var lines: Array[String] = []
-	lines.append("[color=#98c379]Created: %d[/color]" % report.created_scenes.size())
+	lines.append("[color=#98c379]New: %d[/color]" % report.new_scene_count())
+	if report.updated.size() > 0:
+		lines.append("Updated: %d" % report.updated.size())
 	if report.overwritten.size() > 0:
-		lines.append("Overwritten: %d" % report.overwritten.size())
+		lines.append("Replaced: %d" % report.overwritten.size())
+	if report.skipped_existing.size() > 0:
+		lines.append("Skipped (already exist): %d" % report.skipped_existing.size())
 	if report.skipped_files.size() > 0:
 		lines.append("Skipped (no mesh): %d" % report.skipped_files.size())
 	if not report.library_path.is_empty():
 		lines.append("MeshLibrary: %s" % report.library_path)
+		lines.append(report.library_line())
 	for w in report.warnings:
 		lines.append("[color=#e5c07b]⚠ %s[/color]" % w)
 	for e in report.errors:
@@ -409,10 +495,13 @@ func _collect_options() -> MeshToSceneOptions:
 	# index maps straight onto the enum (enum values are plain ints).
 	options.add_collision = _collision_check.button_pressed
 	options.collision_type = _collision_type_option.selected
+	options.collision_layer = _get_layer_bits(_layer_picker)
+	options.collision_mask = _get_layer_bits(_mask_picker)
 	options.scene_root = _scene_root_option.selected
 
 	options.output_folder = _output_edit.text.strip_edges()
 	options.output_layout = _layout_option.selected
+	options.existing_scenes = _existing_option.selected
 
 	options.generate_mesh_library = _gen_library_check.button_pressed
 	options.library_path = _library_path_edit.text.strip_edges()
@@ -423,6 +512,7 @@ func _collect_options() -> MeshToSceneOptions:
 		library_name += ".tres"
 		_library_name_edit.text = library_name
 	options.library_file_name = library_name
+	options.library_previews = _previews_check.button_pressed
 
 	return options
 
@@ -434,12 +524,16 @@ func _save_settings(options: MeshToSceneOptions) -> void:
 	config.set_value("mesh_to_scene", "extensions", options.extensions)
 	config.set_value("mesh_to_scene", "add_collision", options.add_collision)
 	config.set_value("mesh_to_scene", "collision_type", options.collision_type)
+	config.set_value("mesh_to_scene", "collision_layer", options.collision_layer)
+	config.set_value("mesh_to_scene", "collision_mask", options.collision_mask)
 	config.set_value("mesh_to_scene", "scene_root", options.scene_root)
 	config.set_value("mesh_to_scene", "output_folder", options.output_folder)
 	config.set_value("mesh_to_scene", "output_layout", options.output_layout)
+	config.set_value("mesh_to_scene", "existing_scenes", options.existing_scenes)
 	config.set_value("mesh_to_scene", "generate_mesh_library", options.generate_mesh_library)
 	config.set_value("mesh_to_scene", "library_path", options.library_path)
 	config.set_value("mesh_to_scene", "library_file_name", options.library_file_name)
+	config.set_value("mesh_to_scene", "library_previews", options.library_previews)
 	config.save(SETTINGS_PATH)
 
 
@@ -457,11 +551,15 @@ func _load_settings() -> void:
 
 	_collision_check.button_pressed = config.get_value("mesh_to_scene", "add_collision", false)
 	_collision_type_option.selected = config.get_value("mesh_to_scene", "collision_type", 0)
+	_set_layer_bits(_layer_picker, config.get_value("mesh_to_scene", "collision_layer", 1))
+	_set_layer_bits(_mask_picker, config.get_value("mesh_to_scene", "collision_mask", 1))
 	_scene_root_option.selected = config.get_value("mesh_to_scene", "scene_root", 0)
 
 	_output_edit.text = config.get_value("mesh_to_scene", "output_folder", "")
 	_layout_option.selected = config.get_value("mesh_to_scene", "output_layout", 0)
+	_existing_option.selected = config.get_value("mesh_to_scene", "existing_scenes", 0)
 
 	_gen_library_check.button_pressed = config.get_value("mesh_to_scene", "generate_mesh_library", false)
 	_library_path_edit.text = config.get_value("mesh_to_scene", "library_path", "")
 	_library_name_edit.text = config.get_value("mesh_to_scene", "library_file_name", "mesh_library.tres")
+	_previews_check.button_pressed = config.get_value("mesh_to_scene", "library_previews", true)

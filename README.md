@@ -16,7 +16,11 @@ MeshLibrary in one pass.
 - Optional collision: `Trimesh` (exact concave) or `Convex` (hull).
 - Choose the scene root: `MeshInstance3D` or `StaticBody3D`.
 - Mirror the source folder structure in the output, or flatten it.
-- Optionally builds a `MeshLibrary` from the generated scenes, for GridMap.
+- Optionally builds a `MeshLibrary` from the generated scenes, for GridMap,
+  with preview thumbnails.
+- Safe to re-run: scenes are updated in place (your edits and level instances
+  survive) and MeshLibrary items keep their ids, so painted GridMaps stay intact.
+- Collision layer and mask for the generated bodies.
 - Live file count, progress bar, and a color-coded result log. Settings are
   remembered between sessions.
 
@@ -38,6 +42,22 @@ becomes its own scene, named after the mesh node.
 
 See [`addons/mesh_to_scene/README.md`](addons/mesh_to_scene/README.md) for the
 full option reference and tips on using the MeshLibrary with a GridMap.
+
+## Development
+
+The test suite runs inside the Godot editor against a separate testbed project
+(the `tests/` folder is excluded from release archives):
+
+```sh
+GODOT=/path/to/godot TESTBED=/path/to/testbed tests/run.sh --fixtures
+```
+
+The testbed needs `addons/mesh_to_scene` and `tests/` (symlinks to this repo are
+fine), the editor plugin `res://tests/editor_runner/plugin.cfg` enabled, and
+sample models in `assets/khronos/` (from KhronosGroup/glTF-Sample-Assets: Fox,
+CesiumMan, Lantern, ABeautifulGame, BoxAnimated). Synthetic fixtures are
+generated into `assets/synthetic/` by `--fixtures`. Add `--window` to run with a
+renderer (needed for the preview test).
 
 ## License
 

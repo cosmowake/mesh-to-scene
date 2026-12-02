@@ -18,6 +18,12 @@ enum SceneRoot {
 	STATIC_BODY, ## Root is a StaticBody3D; the mesh and collision are its children.
 }
 
+enum ExistingScenes {
+	UPDATE, ## Refresh the generated mesh/collision nodes, keep everything the user added.
+	REPLACE, ## Rebuild the scene from scratch, discarding manual edits.
+	SKIP, ## Leave existing scenes untouched; only create missing ones.
+}
+
 enum OutputLayout {
 	MIRROR, ## Recreate the source sub-folder structure under the output folder.
 	FLATTEN, ## Save every generated scene directly in the output folder.
@@ -38,6 +44,12 @@ var add_collision: bool = false
 ## Which kind of collision shape to build when [member add_collision] is true.
 var collision_type: CollisionType = CollisionType.TRIMESH
 
+## Physics layers the generated StaticBody3D is on (bitmask, layer 1 = bit 0).
+var collision_layer: int = 1
+
+## Physics layers the generated StaticBody3D scans (bitmask).
+var collision_mask: int = 1
+
 ## Node layout of each generated scene.
 var scene_root: SceneRoot = SceneRoot.MESH_INSTANCE
 
@@ -47,6 +59,9 @@ var output_folder: String = ""
 ## How generated scenes are laid out under [member output_folder].
 var output_layout: OutputLayout = OutputLayout.MIRROR
 
+## What to do when a scene with the same path already exists.
+var existing_scenes: ExistingScenes = ExistingScenes.UPDATE
+
 ## Whether to build a MeshLibrary from every converted mesh.
 var generate_mesh_library: bool = false
 
@@ -55,6 +70,12 @@ var library_path: String = ""
 
 ## File name (including the .tres extension) of the MeshLibrary.
 var library_file_name: String = "mesh_library.tres"
+
+## Render a thumbnail for every MeshLibrary item (needs the editor with a renderer).
+var library_previews: bool = true
+
+## Thumbnail size in pixels.
+var preview_size: int = 128
 
 
 ## Returns a non-empty error string if the options are not usable, or "" if valid.

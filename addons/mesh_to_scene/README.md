@@ -14,7 +14,12 @@ MeshLibrary in one pass.
 - Optional collision: `Trimesh` (exact concave) or `Convex` (hull).
 - Choose the scene root: `MeshInstance3D` or `StaticBody3D`.
 - Mirror the source folder structure in the output, or flatten it.
-- Optionally builds a `MeshLibrary` from the generated scenes, for GridMap.
+- Optionally builds a `MeshLibrary` from the generated scenes, for GridMap,
+  with preview thumbnails for the GridMap palette.
+- Safe to re-run: existing scenes are updated in place (your added nodes and
+  instances in levels stay intact) and MeshLibrary items keep their ids, so
+  tiles already painted in a GridMap stay put.
+- Collision layer and mask for the generated bodies.
 - Live file count, progress bar, and a color-coded result log. Settings are
   remembered between sessions.
 
@@ -41,15 +46,35 @@ Fill in the dock and press **Convert**:
   `StaticBody3D` (mesh and collision as children).
 - **Add collision** — generate collision for each mesh.
   - **Collision type** — `Trimesh` (exact concave) or `Convex` (hull).
+  - **Collision layer / mask** — physics layers of the generated `StaticBody3D`
+    (names come from *Project Settings → Layer Names → 3D Physics*).
 - **Output folder** — where scenes are saved (required).
 - **Output layout** — `Mirror source folders` or `Flatten into one folder`.
+- **Existing scenes** — what to do when a scene already exists:
+  - `Update (keep my edits)` *(default)* — refresh the mesh, collision and
+    collision layers; keep every node and setting you added yourself.
+  - `Replace` — rebuild the scene from scratch.
+  - `Skip` — leave it untouched and only create new scenes.
 - **Generate MeshLibrary** — also build a `MeshLibrary` from the generated
-  scenes, saved to the given folder and file name (overwrites an existing file).
+  scenes, saved to the given folder and file name.
+  - **Generate previews** — render a thumbnail per item.
 
 Each `MeshInstance3D` found in a file becomes its own scene, named after the
-mesh node. Existing scenes with the same name are overwritten. Files with a
-skeleton/skin are exported as static geometry (a warning is logged); files with
-no mesh are skipped.
+mesh node. Files with a skeleton/skin are exported as static geometry (a
+warning is logged); files with no mesh are skipped.
+
+## Re-running on an existing project
+
+Converting again after the source models change is safe:
+
+- A regenerated scene keeps its path and uid, so its instances in your levels
+  stay linked. In `Update` mode the converter only touches the nodes it created
+  (they carry a hidden `_mesh_to_scene` metadata tag); scenes made by version
+  1.0 are recognised by their layout. Scenes open in the editor are reloaded.
+- An existing MeshLibrary is updated, not rebuilt: items are matched by name and
+  keep their ids, new meshes get new ids, and items whose scene was not part of
+  this run are kept. Item settings the converter does not manage (navigation
+  mesh, shadow casting…) are preserved.
 
 ## Using the MeshLibrary with a GridMap
 
@@ -66,8 +91,8 @@ no mesh are skipped.
   into the geometry, so generated scenes and MeshLibrary items use identity
   transforms and appear upright and correctly sized — including inside a GridMap.
   Level-of-detail (LOD) meshes are not carried through the bake.
-- MeshLibrary items are created without preview thumbnails; open the library in
-  the editor to generate previews if you need them.
+- Previews need the editor with a renderer; they are skipped (with a warning)
+  when the editor runs with `--headless`.
 
 ## License
 
