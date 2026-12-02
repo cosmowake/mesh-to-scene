@@ -1,41 +1,58 @@
 # Mesh to Scene Batch Converter
 
-A Godot 4 editor plugin that batch-converts imported mesh files
-(`.fbx`, `.glb`, `.gltf`) into individual `.tscn` scenes — one per mesh — with
-optional collision generation and MeshLibrary building.
+A Godot 4 editor plugin that turns a folder of models — a whole modular kit —
+into ready-to-use scenes and a GridMap MeshLibrary in one pass, and keeps them
+up to date when the models change.
 
-Turn a whole modular asset kit into ready-to-use scenes and a GridMap
-MeshLibrary in one pass.
+![Mesh to Scene turns a folder of models into scenes and a GridMap MeshLibrary](media/cover.png)
 
-<img src="media/screenshot-dock.png" alt="The Mesh to Scene dock" width="360">
+| Convert a kit | Paint with the generated MeshLibrary | The dock |
+|---|---|---|
+| <img src="media/convert.gif" alt="Converting a kit: preview, Convert, progress, result" width="250"> | <img src="media/paint.gif" alt="Painting a town on a GridMap with the generated MeshLibrary" width="420"> | <img src="media/tour.gif" alt="A tour of the dock's sections" width="170"> |
+
+The pictures use Kenney's City Builder Starter Kit models (CC0).
 
 ## Features
 
-- Scans a folder (optionally recursively) for `.fbx`, `.glb` and `.gltf` files.
-- Creates one scene per mesh — a file with several meshes yields several scenes.
-- Optional collision: `Trimesh` (exact concave) or `Convex` (hull).
-- Choose the scene root: `MeshInstance3D` or `StaticBody3D`.
-- Mirror the source folder structure in the output, or flatten it.
-- Optionally builds a `MeshLibrary` from the generated scenes, for GridMap,
-  with preview thumbnails.
-- Safe to re-run: scenes are updated in place (your edits and level instances
-  survive) and MeshLibrary items keep their ids, so painted GridMaps stay intact.
-- Collision layer and mask for the generated bodies.
-- Live preview of what a conversion will do, and project presets to share settings.
-- Shared materials folder, material replacement by name, and name templates.
+**Convert**
+- `.fbx`, `.glb`, `.gltf`, `.blend`, `.dae` and `.obj` models, one scene per
+  mesh, with the import transform baked in so pieces stand upright and to scale.
+- A live preview of what Convert will do, Cancel, and presets you keep in the
+  project so a team converts a kit the same way.
+- Name templates, mirrored or flat output folders, pivot alignment.
+
+**Re-run safely**
+- Existing scenes are updated in place: your nodes and edits stay, uids stay, so
+  level instances stay linked. MeshLibrary items keep their ids, so painted
+  GridMaps stay intact.
+- Unchanged models are skipped; a kit can re-convert itself when its models are
+  re-imported.
+
+**Collision and physics**
+- Collision from the model (Godot `-col` hints, `UCX_`/`UBX_`/`USP_`/`UCP_`,
+  `Name_col`) or generated: trimesh, convex, box, sphere, capsule, cylinder,
+  multi-convex. Layers, mask and a physics material.
+- Static, rigid, animatable or area roots.
+
+**More from the model**
+- Attachment points (`SOCKET_` and parented empties) as `Marker3D`.
 - Automatic LODs, and hand-made `_LOD0`/`_LOD1` meshes grouped into one scene.
-- Animated models (skeleton + AnimationPlayer) as inherited scenes that keep their animations.
-- Fast re-runs that skip unchanged models, optional auto re-convert on re-import, and Cancel.
-- Optional separate binary mesh files: scenes and the MeshLibrary share geometry instead of copying it.
-- Collision authored in the model (`-col` hints, `UCX_`/`UBX_`/`USP_`/`UCP_`, `_col`)
-  or generated (trimesh, convex, box, sphere, capsule, cylinder, multi-convex);
-  static, rigid, animatable or area roots; attachment points as `Marker3D`.
-- Occluders for big solid pieces, for faster dense levels.
-- `.fbx`, `.glb`, `.gltf`, `.blend`, `.dae` and `.obj` sources.
-- MeshLibraries per sub-folder, per-item shadows, navigation meshes, a cell-size
-  hint, and GridMap tiles turned back into full scenes at runtime or in the editor.
-- Live file count, progress bar, and a color-coded result log. Settings are
-  remembered between sessions.
+- Animated models (skeleton, AnimationPlayer) as inherited scenes.
+- Shared materials folder, material replacement by name, warnings when two
+  different materials share a name.
+- Occluders for big solid pieces.
+- Optional separate binary mesh files: several times smaller output, much
+  faster re-runs on big kits.
+
+**GridMap**
+- MeshLibrary with thumbnails, collision, optional navigation meshes and
+  per-item shadows; one library per sub-folder if you like.
+- A hint for the right cell size, and a list of pieces that would overlap.
+- Painted tiles can become the full scenes again — at runtime with
+  `MeshToSceneGridSpawner`, or once in the editor.
+
+Every control in the dock has a tooltip explaining what it does and when to use
+it.
 
 ## Requirements
 

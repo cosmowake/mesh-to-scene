@@ -309,6 +309,8 @@ func _build_materials_section() -> void:
 	box.add_child(_map_group)
 	_material_map_edit = _add_folder_row("Map", "A Mesh to Scene material map (.tres).", _map_group, true)
 	var create_map := Button.new()
+	create_map.clip_text = true
+	create_map.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	create_map.text = "Create map from source materials"
 	create_map.tooltip_text = "Write every material name found in the source files into the map (creating the file if needed) and open it in the Inspector, ready for you to assign replacements. Existing entries are kept."
 	create_map.pressed.connect(_on_create_map_pressed)
@@ -347,12 +349,16 @@ func _build_library_section() -> void:
 	tools_label.text = "GridMap → scenes"
 	box.add_child(tools_label)
 	var spawner_button := Button.new()
+	spawner_button.clip_text = true
+	spawner_button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	spawner_button.text = "Add scene spawner to GridMap"
 	spawner_button.tooltip_text = "Adds a MeshToSceneGridSpawner under the selected GridMap. Keep painting with the GridMap as usual; when the game runs, every painted tile becomes its full scene — with scripts, lights, animations, attachment points and anything you added to the scene. Nothing changes in the editor. Undo with Ctrl+Z."
 	spawner_button.pressed.connect(_on_add_spawner_pressed)
 	box.add_child(spawner_button)
 	_inputs.append(spawner_button)
 	var bake_button := Button.new()
+	bake_button.clip_text = true
+	bake_button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	bake_button.text = "Replace GridMap tiles with scenes"
 	bake_button.tooltip_text = "Turns the selected GridMap's painted tiles into scene instances right now, in the editor: they appear in a new node next to the GridMap (which is hidden), so you can then edit each piece by hand. Use it once the layout is final. Undo with Ctrl+Z."
 	bake_button.pressed.connect(_on_bake_grid_pressed)
@@ -376,6 +382,8 @@ func _build_footer() -> void:
 	add_child(_problem_label)
 
 	_convert_button = Button.new()
+	_convert_button.clip_text = true
+	_convert_button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_convert_button.text = "Convert"
 	_convert_button.tooltip_text = CONVERT_TOOLTIP
 	_convert_button.pressed.connect(_on_convert_pressed)
@@ -392,6 +400,8 @@ func _build_footer() -> void:
 	add_child(_progress)
 
 	_show_button = Button.new()
+	_show_button.clip_text = true
+	_show_button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	_show_button.text = "Show in FileSystem"
 	_show_button.tooltip_text = "Select the output folder in the FileSystem dock."
 	_show_button.visible = false
@@ -498,6 +508,10 @@ func _add_row(label_text: String, control: Control, tooltip: String, parent: Nod
 func _add_check(text: String, pressed: bool, tooltip: String, parent: Node) -> CheckBox:
 	var check := CheckBox.new()
 	check.text = text
+	# Shrink with the dock (ellipsis) instead of forcing it wider; the tooltip
+	# has the full text.
+	check.clip_text = true
+	check.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	check.button_pressed = pressed
 	check.tooltip_text = tooltip
 	check.toggled.connect(func(_p: bool) -> void: _on_changed())
@@ -568,14 +582,14 @@ const EXTENSION_HELP := {
 
 
 func _add_file_type_row(parent: Node) -> void:
-	var box := GridContainer.new()
-	box.columns = 3
+	# Wraps onto more rows when the dock is narrow.
+	var box := HFlowContainer.new()
 	for ext in ["fbx", "glb", "gltf", "blend", "dae", "obj"]:
 		var check := CheckBox.new()
 		check.text = "." + ext
 		check.button_pressed = ext in ["fbx", "glb", "gltf"]
 		check.tooltip_text = EXTENSION_HELP[ext]
-		check.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		check.custom_minimum_size.x = 70 * _editor_scale()
 		check.toggled.connect(func(_p: bool) -> void: _on_changed())
 		box.add_child(check)
 		_inputs.append(check)
