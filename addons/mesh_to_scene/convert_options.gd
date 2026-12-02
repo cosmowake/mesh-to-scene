@@ -48,6 +48,18 @@ var extensions: PackedStringArray = ["fbx", "glb", "gltf"]
 ## folder name, {index} position of the mesh in its file (0-based).
 var name_template: String = "{name}"
 
+## Generate level-of-detail versions of every mesh (like Godot's importer does).
+## Baking the import transform drops the importer's own LODs, so this rebuilds them.
+var generate_lods: bool = true
+
+## Group meshes named Name_LOD0, Name_LOD1... (same file) into one scene "Name"
+## whose LOD nodes switch with visibility ranges.
+var handmade_lods: bool = false
+
+## Camera distances (meters) at which hand-made LODs switch: LOD0 -> LOD1 at the
+## first value, LOD1 -> LOD2 at the second, and so on. Missing values double the last.
+var lod_distances: PackedFloat32Array = [20.0, 50.0, 100.0]
+
 ## How materials are stored, see [enum MaterialMode].
 var material_mode: MaterialMode = MaterialMode.KEEP_EMBEDDED
 

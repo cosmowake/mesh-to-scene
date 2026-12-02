@@ -23,6 +23,8 @@ MeshLibrary in one pass.
 - Shared materials: save each material once to a folder and reuse it across all
   scenes (and kits), or swap materials by name with a material map.
 - Name templates such as `{file}_{name}`.
+- Level of detail: automatic LODs for every mesh, and hand-made `_LOD0`,
+  `_LOD1`… meshes grouped into one scene that switches by distance.
 - Live file count, progress bar, and a color-coded result log. Settings are
   remembered between sessions.
 
@@ -56,6 +58,17 @@ Fill in the dock and press **Convert**:
   - **Collision type** — `Trimesh` (exact concave) or `Convex` (hull).
   - **Collision layer / mask** — physics layers of the generated `StaticBody3D`
     (names come from *Project Settings → Layer Names → 3D Physics*).
+- **LOD → Generate LODs** *(on by default)* — build automatic LODs for every
+  mesh, the same way Godot's importer does. (Baking the import transform drops
+  the importer's own LODs, so the importer's LOD setting does not affect the
+  generated scenes; this option does.)
+- **LOD → Hand-made LODs** — meshes named `Name_LOD0`, `Name_LOD1`… (also
+  `-LOD1`, `.lod1`, `NameLOD1`, any case) from the same file become one scene
+  `Name`: LOD0 is the main mesh, the others are `LOD1`, `LOD2`… nodes, and each
+  is shown only within its distance band (visibility ranges).
+  **Switch distances** sets where they switch (default `20, 50, 100` m).
+  Collision and the MeshLibrary item use LOD0 — a GridMap item holds a single
+  mesh, so in a GridMap only the automatic LODs apply.
 - **Materials → Storage**
   - `Keep in each scene` *(default)* — every scene embeds its own copy.
   - `Shared folder` — each material is stored once as `<Material name>.tres` in
@@ -109,7 +122,8 @@ Converting again after the source models change is safe:
 - Each mesh's import transform (the FBX/glTF axis and unit conversion) is baked
   into the geometry, so generated scenes and MeshLibrary items use identity
   transforms and appear upright and correctly sized — including inside a GridMap.
-  Level-of-detail (LOD) meshes are not carried through the bake.
+  The importer's LODs and blend shapes are not carried through the bake; use
+  **Generate LODs** to rebuild LODs.
 - Previews need the editor with a renderer; they are skipped (with a warning)
   when the editor runs with `--headless`.
 

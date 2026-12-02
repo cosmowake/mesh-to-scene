@@ -32,6 +32,10 @@ var _scene_root_option: OptionButton
 var _name_template_edit: LineEdit
 var _name_preview_label: Label
 
+var _generate_lods_check: CheckBox
+var _handmade_lods_check: CheckBox
+var _lod_distances_edit: LineEdit
+
 var _material_mode_option: OptionButton
 var _materials_group: VBoxContainer
 var _materials_folder_edit: LineEdit
@@ -105,6 +109,18 @@ func _ready() -> void:
 	_set_layer_bits(_mask_picker, 1)
 
 	_add_separator()
+	_add_heading("LOD")
+	_generate_lods_check = _add_check("Generate LODs", true,
+		"Build automatic level-of-detail versions of every mesh, like Godot's importer does.\nNeeded because baking the import transform drops the importer's own LODs.")
+	_handmade_lods_check = _add_check("Hand-made LODs (_LODn)", false,
+		"Group meshes named Name_LOD0, Name_LOD1… from the same file into one scene \"Name\". The LODs switch by camera distance (visibility ranges). Collision and the MeshLibrary item use LOD0.")
+	_handmade_lods_check.toggled.connect(func(pressed: bool) -> void: _lod_distances_edit.get_parent().visible = pressed)
+	var lod_group := VBoxContainer.new()
+	add_child(lod_group)
+	_lod_distances_edit = _add_line_edit("Switch distances (m)", "20, 50, 100",
+		"Camera distance where LOD0 switches to LOD1, LOD1 to LOD2, and so on. Missing values double the last one.", lod_group)
+
+	_add_separator()
 	_add_heading("Materials")
 	_material_mode_option = _add_option("Storage", ["Keep in each scene", "Shared folder"],
 		"Keep in each scene: every scene embeds its own copy of the source materials.\nShared folder: each material is saved once as <name>.tres in one folder and shared by every scene. A file that already exists there is reused as is, so you can tweak shared materials and re-run safely.")
@@ -171,6 +187,7 @@ func _ready() -> void:
 
 	_load_settings()
 	_on_material_mode_changed()
+	_lod_distances_edit.get_parent().visible = _handmade_lods_check.button_pressed
 	_update_name_preview()
 	_on_collision_toggled(_collision_check.button_pressed)
 	_on_generate_library_toggled(_gen_library_check.button_pressed)
@@ -631,6 +648,9 @@ func _collect_options() -> MeshToSceneOptions:
 	options.scene_root = _scene_root_option.selected
 
 	options.name_template = _name_template_edit.text.strip_edges()
+	options.generate_lods = _generate_lods_check.button_pressed
+	options.handmade_lods = _handmade_lods_check.button_pressed
+	options.lod_distances = _parse_distances(_lod_distances_edit.text)
 	options.material_mode = _material_mode_option.selected
 	options.materials_folder = _materials_folder_edit.text.strip_edges()
 	options.material_map_path = _material_map_edit.text.strip_edges()
@@ -653,6 +673,16 @@ func _collect_options() -> MeshToSceneOptions:
 	return options
 
 
+## Parses "20, 50, 100" into positive distances, ignoring anything that is not a number.
+func _parse_distances(text: String) -> PackedFloat32Array:
+	var result := PackedFloat32Array()
+	for part in text.replace(";", ",").split(",", false):
+		var value := part.strip_edges()
+		if value.is_valid_float() and value.to_float() > 0.0:
+			result.append(value.to_float())
+	return result
+
+
 func _save_settings(options: MeshToSceneOptions) -> void:
 	var config := ConfigFile.new()
 	config.set_value("mesh_to_scene", "source_folder", options.source_folder)
@@ -664,6 +694,9 @@ func _save_settings(options: MeshToSceneOptions) -> void:
 	config.set_value("mesh_to_scene", "collision_mask", options.collision_mask)
 	config.set_value("mesh_to_scene", "scene_root", options.scene_root)
 	config.set_value("mesh_to_scene", "name_template", options.name_template)
+	config.set_value("mesh_to_scene", "generate_lods", options.generate_lods)
+	config.set_value("mesh_to_scene", "handmade_lods", options.handmade_lods)
+	config.set_value("mesh_to_scene", "lod_distances", _lod_distances_edit.text.strip_edges())
 	config.set_value("mesh_to_scene", "material_mode", options.material_mode)
 	config.set_value("mesh_to_scene", "materials_folder", options.materials_folder)
 	config.set_value("mesh_to_scene", "material_map_path", options.material_map_path)
@@ -696,6 +729,9 @@ func _load_settings() -> void:
 	_scene_root_option.selected = config.get_value("mesh_to_scene", "scene_root", 0)
 
 	_name_template_edit.text = config.get_value("mesh_to_scene", "name_template", "{name}")
+	_generate_lods_check.button_pressed = config.get_value("mesh_to_scene", "generate_lods", true)
+	_handmade_lods_check.button_pressed = config.get_value("mesh_to_scene", "handmade_lods", false)
+	_lod_distances_edit.text = config.get_value("mesh_to_scene", "lod_distances", "20, 50, 100")
 	_material_mode_option.selected = config.get_value("mesh_to_scene", "material_mode", 0)
 	_materials_folder_edit.text = config.get_value("mesh_to_scene", "materials_folder", "")
 	_material_map_edit.text = config.get_value("mesh_to_scene", "material_map_path", "")

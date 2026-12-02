@@ -143,6 +143,10 @@ static func _convert_file(
 			"%s contains a skeleton/skin; meshes are exported as static geometry." % file_path.get_file()
 		)
 
+	# Each group becomes one scene: a plain mesh on its own, or hand-made LODs
+	# (Name_LOD0, Name_LOD1...) together.
+	var groups: Array[Dictionary] = []
+	var group_by_base := {}
 	for index in mesh_nodes.size():
 		var mesh_node := mesh_nodes[index]
 		if mesh_node.mesh == null:
@@ -155,8 +159,31 @@ static func _convert_file(
 		var xform := _transform_relative_to(mesh_node, instance)
 		var baked := _bake_mesh(mesh_node.mesh, xform)
 		_apply_materials(baked, file_path, options, report, run)
-		var scene_name := format_name(options, mesh_node.name, file_path, index)
-		_save_mesh_scene(baked, scene_name, "%s:%s" % [file_path.get_file(), mesh_node.name], file_path, options, report, run)
+		if options.generate_lods:
+			baked = _with_generated_lods(baked)
+
+		var base_name := String(mesh_node.name)
+		var level := -1
+		if options.handmade_lods:
+			var parts := split_lod_name(base_name)
+			base_name = parts[0]
+			level = parts[1]
+		if level >= 0 and group_by_base.has(base_name):
+			group_by_base[base_name]["levels"][level] = baked
+			continue
+		var group := {"name": base_name, "index": index, "levels": {maxi(level, 0): baked}}
+		groups.append(group)
+		if level >= 0:
+			group_by_base[base_name] = group
+
+	for group in groups:
+		var levels: Array = group["levels"].keys()
+		levels.sort()
+		var meshes: Array[Mesh] = []
+		for level in levels:
+			meshes.append(group["levels"][level])
+		var scene_name := format_name(options, group["name"], file_path, group["index"])
+		_save_mesh_scene(meshes, scene_name, "%s:%s" % [file_path.get_file(), group["name"]], file_path, options, report, run)
 
 	instance.free()
 
@@ -213,10 +240,39 @@ static func _transform_relative_to(node: Node3D, root: Node) -> Transform3D:
 	return result
 
 
-## Builds (or refreshes) and saves the scene for one mesh. The path is recorded
+## Splits a hand-made LOD name such as "Tree_LOD1" into ["Tree", 1]. Names
+## without a LOD suffix return [name, -1]. Accepts _, -, . or space (or nothing)
+## before "LOD", in any letter case.
+static func split_lod_name(node_name: String) -> Array:
+	var regex := RegEx.create_from_string("(?i)^(.+?)[_\\-. ]?lod(\\d+)$")
+	var match := regex.search(node_name)
+	if match == null:
+		return [node_name, -1]
+	return [match.get_string(1), match.get_string(2).to_int()]
+
+
+## Returns a copy of [param mesh] with automatically generated LODs, built the
+## same way Godot's scene importer builds them.
+static func _with_generated_lods(mesh: ArrayMesh) -> ArrayMesh:
+	var importer := ImporterMesh.new()
+	for surface in mesh.get_surface_count():
+		importer.add_surface(
+			mesh.surface_get_primitive_type(surface),
+			mesh.surface_get_arrays(surface),
+			[], {},
+			mesh.surface_get_material(surface),
+			mesh.surface_get_name(surface)
+		)
+	# Same angles as the importer's defaults (normal merge 60°, split 25°).
+	importer.generate_lods(60.0, 25.0, [])
+	return importer.get_mesh()
+
+
+## Builds (or refreshes) and saves the scene for one mesh, or for one group of
+## hand-made LOD meshes ([param meshes] ordered LOD0 first). The path is recorded
 ## in [member MeshToSceneReport.created_scenes] so the library can include it.
 static func _save_mesh_scene(
-	mesh: Mesh,
+	meshes: Array[Mesh],
 	scene_name: String,
 	source_label: String,
 	source_file: String,
@@ -250,13 +306,13 @@ static func _save_mesh_scene(
 
 	var shape: Shape3D = null
 	if options.add_collision:
-		shape = _make_shape(mesh, options.collision_type)
+		shape = _make_shape(meshes[0], options.collision_type)
 
 	var root: Node = null
 	var updated := false
 	if existed and options.existing_scenes == MeshToSceneOptions.ExistingScenes.UPDATE:
 		root = _load_for_update(out_path)
-		if root != null and _update_scene_tree(root, mesh, shape, options, out_path, report):
+		if root != null and _update_scene_tree(root, meshes, shape, options, out_path, report):
 			updated = true
 		else:
 			if root != null:
@@ -265,7 +321,7 @@ static func _save_mesh_scene(
 			report.warnings.append("%s has no mesh node to update; it was rebuilt." % out_path)
 
 	if root == null:
-		root = _build_scene_tree(mesh, scene_name, shape, options)
+		root = _build_scene_tree(meshes, scene_name, shape, options)
 
 	var packed := PackedScene.new()
 	var pack_error := packed.pack(root)
@@ -302,7 +358,7 @@ static func _load_for_update(path: String) -> Node:
 ## Nodes the user added are left alone. Returns false if no mesh node was found.
 static func _update_scene_tree(
 	root: Node,
-	mesh: Mesh,
+	meshes: Array[Mesh],
 	shape: Shape3D,
 	options: MeshToSceneOptions,
 	path: String,
@@ -313,7 +369,8 @@ static func _update_scene_tree(
 	var mesh_node := _find_role(root, ROLE_MESH) as MeshInstance3D
 	if mesh_node == null:
 		return false
-	mesh_node.mesh = mesh
+	mesh_node.mesh = meshes[0]
+	_sync_lod_nodes(root, mesh_node, meshes, options)
 
 	var wants_body_root := options.scene_root == MeshToSceneOptions.SceneRoot.STATIC_BODY
 	if wants_body_root != (root is StaticBody3D):
@@ -396,12 +453,14 @@ static func _first_owned(root: Node, predicate: Callable, node: Node = null) -> 
 ## Creates the node tree for one scene according to the chosen root type.
 ## All non-root nodes get [param root] as their owner so PackedScene keeps them.
 static func _build_scene_tree(
-	mesh: Mesh,
+	meshes: Array[Mesh],
 	scene_name: String,
 	shape: Shape3D,
 	options: MeshToSceneOptions
 ) -> Node3D:
 	var root: Node3D
+	var mesh := meshes[0]
+	var primary: MeshInstance3D
 
 	# The mesh geometry is already baked into world orientation, so every node
 	# below keeps an identity transform.
@@ -411,6 +470,7 @@ static func _build_scene_tree(
 			mesh_instance.mesh = mesh
 			mesh_instance.name = scene_name
 			mesh_instance.set_meta(META, ROLE_MESH)
+			primary = mesh_instance
 			if shape != null:
 				var body := _new_body("StaticBody3D", options)
 				var collision := CollisionShape3D.new()
@@ -427,6 +487,7 @@ static func _build_scene_tree(
 			mesh_instance.name = "MeshInstance3D"
 			mesh_instance.mesh = mesh
 			mesh_instance.set_meta(META, ROLE_MESH)
+			primary = mesh_instance
 			body.add_child(mesh_instance)
 			if shape != null:
 				var collision := CollisionShape3D.new()
@@ -436,8 +497,56 @@ static func _build_scene_tree(
 				body.add_child(collision)
 			root = body
 
+	_sync_lod_nodes(root, primary, meshes, options)
 	_set_owner_recursive(root, root)
 	return root
+
+
+## Creates, updates or removes the extra LOD nodes (roles "lod1", "lod2"...) so
+## they match [param meshes], and sets every LOD's visibility range. LOD nodes
+## sit next to the primary mesh, or under it when it is the scene root.
+static func _sync_lod_nodes(root: Node, primary: MeshInstance3D, meshes: Array[Mesh], options: MeshToSceneOptions) -> void:
+	var had_lods := _find_role(root, "lod1") != null
+	var parent: Node = primary if primary == root else primary.get_parent()
+
+	for level in range(1, meshes.size()):
+		var role := "lod%d" % level
+		var node := _find_role(root, role) as MeshInstance3D
+		if node == null:
+			node = MeshInstance3D.new()
+			node.name = "LOD%d" % level
+			node.set_meta(META, role)
+			parent.add_child(node)
+			node.owner = root
+		node.mesh = meshes[level]
+		node.visibility_range_begin = _lod_distance(options, level - 1)
+		node.visibility_range_end = _lod_distance(options, level) if level < meshes.size() - 1 else 0.0
+
+	# Drop LOD nodes left over from a run that had more levels.
+	var level := meshes.size()
+	while true:
+		var stale := _find_role(root, "lod%d" % level)
+		if stale == null:
+			break
+		stale.get_parent().remove_child(stale)
+		stale.free()
+		level += 1
+
+	if meshes.size() > 1:
+		primary.visibility_range_begin = 0.0
+		primary.visibility_range_end = _lod_distance(options, 0)
+	elif had_lods:
+		primary.visibility_range_end = 0.0
+
+
+## Distance at which LOD [param boundary] switches to the next one.
+static func _lod_distance(options: MeshToSceneOptions, boundary: int) -> float:
+	var distances := options.lod_distances
+	if distances.is_empty():
+		return 20.0 * pow(2.0, boundary)
+	if boundary < distances.size():
+		return distances[boundary]
+	return distances[distances.size() - 1] * pow(2.0, boundary - distances.size() + 1)
 
 
 static func _new_body(node_name: String, options: MeshToSceneOptions) -> StaticBody3D:
