@@ -23,6 +23,11 @@ enum MaterialMode {
 	SHARED_FOLDER, ## Materials live as .tres files in one folder, shared by name.
 }
 
+enum AnimatedMode {
+	BAKE_STATIC, ## Treat animated files like any other: one static scene per mesh.
+	INHERITED_SCENE, ## One inherited scene per file, keeping skeleton and animations.
+}
+
 enum ExistingScenes {
 	UPDATE, ## Refresh the generated mesh/collision nodes, keep everything the user added.
 	REPLACE, ## Rebuild the scene from scratch, discarding manual edits.
@@ -59,6 +64,14 @@ var handmade_lods: bool = false
 ## Camera distances (meters) at which hand-made LODs switch: LOD0 -> LOD1 at the
 ## first value, LOD1 -> LOD2 at the second, and so on. Missing values double the last.
 var lod_distances: PackedFloat32Array = [20.0, 50.0, 100.0]
+
+## How files with a Skeleton3D or an AnimationPlayer are converted. With
+## INHERITED_SCENE each such file becomes one scene that inherits the imported
+## model (like Scene > New Inherited Scene), named with the name template where
+## {name} is the file name. It keeps the skeleton, skin and AnimationPlayer, and
+## follows re-imports automatically. Collision, LOD, material and MeshLibrary
+## options do not apply to these scenes.
+var animated_mode: AnimatedMode = AnimatedMode.BAKE_STATIC
 
 ## How materials are stored, see [enum MaterialMode].
 var material_mode: MaterialMode = MaterialMode.KEEP_EMBEDDED

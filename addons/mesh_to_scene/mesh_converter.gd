@@ -138,9 +138,14 @@ static func _convert_file(
 		instance.free()
 		return
 
-	if _has_skeleton(instance):
+	var animated := _has_skeleton(instance) or _has_animation_player(instance)
+	if animated and options.animated_mode == MeshToSceneOptions.AnimatedMode.INHERITED_SCENE:
+		instance.free()
+		_save_inherited_scene(file_path, options, report, run)
+		return
+	if animated:
 		report.warnings.append(
-			"%s contains a skeleton/skin; meshes are exported as static geometry." % file_path.get_file()
+			"%s is animated (skeleton or AnimationPlayer); meshes are exported as static geometry. Set 'Animated models' to 'Inherited scene' to keep the animation." % file_path.get_file()
 		)
 
 	# Each group becomes one scene: a plain mesh on its own, or hand-made LODs
@@ -216,6 +221,97 @@ static func _first_collision_shape(node: Node) -> CollisionShape3D:
 		if found != null:
 			return found
 	return null
+
+
+static func _has_animation_player(node: Node) -> bool:
+	if node is AnimationPlayer:
+		return true
+	for child in node.get_children():
+		if _has_animation_player(child):
+			return true
+	return false
+
+
+## Writes a scene that inherits the imported model [param source_file], the same
+## as Scene > New Inherited Scene. Godot's PackedScene.pack() cannot produce
+## inheritance from script, so the small .tscn is written directly.
+static func _save_inherited_scene(
+	source_file: String,
+	options: MeshToSceneOptions,
+	report: MeshToSceneReport,
+	run: _RunState
+) -> void:
+	var scene_name := format_name(options, source_file.get_file().get_basename(), source_file, 0)
+	var out_dir := _output_dir_for(source_file, options)
+	var out_path := out_dir.path_join("%s.tscn" % scene_name)
+
+	if run.scene_sources.has(out_path):
+		report.warnings.append(
+			"%s would be produced by more than one source (%s and %s); only the first was kept."
+			% [out_path, run.scene_sources[out_path], source_file.get_file()]
+		)
+		return
+	run.scene_sources[out_path] = source_file.get_file()
+
+	if FileAccess.file_exists(out_path):
+		match options.existing_scenes:
+			MeshToSceneOptions.ExistingScenes.SKIP:
+				report.animated_scenes.append(out_path)
+				report.skipped_existing.append(out_path)
+				return
+			MeshToSceneOptions.ExistingScenes.UPDATE:
+				# An inherited scene follows its source on its own; rewriting it
+				# would only risk the user's edits.
+				if _inherits_from(out_path, source_file):
+					report.animated_scenes.append(out_path)
+				else:
+					report.warnings.append(
+						"%s already exists and is not based on %s; it was left untouched. Use 'Existing scenes: Replace' to overwrite it."
+						% [out_path, source_file.get_file()]
+					)
+				return
+
+	var dir_error := _ensure_dir(out_dir)
+	if dir_error != OK:
+		report.errors.append("Could not create folder %s (error %d)" % [out_dir, dir_error])
+		return
+
+	var existed := FileAccess.file_exists(out_path)
+	var file := FileAccess.open(out_path, FileAccess.WRITE)
+	if file == null:
+		report.errors.append("Could not write %s (error %d)" % [out_path, FileAccess.get_open_error()])
+		return
+	file.store_string(_inherited_scene_text(scene_name, source_file, out_path))
+	file.close()
+
+	report.animated_scenes.append(out_path)
+	if existed:
+		report.overwritten.append(out_path)
+
+
+## Text of a .tscn whose root instances [param source_file]. Keeps the uid of an
+## existing scene at [param out_path] so references to it stay valid.
+static func _inherited_scene_text(scene_name: String, source_file: String, out_path: String) -> String:
+	var scene_uid := ResourceLoader.get_resource_uid(out_path) if FileAccess.file_exists(out_path) else ResourceUID.INVALID_ID
+	if scene_uid == ResourceUID.INVALID_ID:
+		scene_uid = ResourceUID.create_id()
+	var header := "[gd_scene load_steps=2 format=3 uid=\"%s\"]" % ResourceUID.id_to_text(scene_uid)
+
+	var source_uid := ResourceLoader.get_resource_uid(source_file)
+	var uid_attr := (" uid=\"%s\"" % ResourceUID.id_to_text(source_uid)) if source_uid != ResourceUID.INVALID_ID else ""
+	var ext := "[ext_resource type=\"PackedScene\"%s path=\"%s\" id=\"1_source\"]" % [uid_attr, source_file]
+	var node := "[node name=\"%s\" instance=ExtResource(\"1_source\")]" % scene_name.c_escape()
+	return "%s\n\n%s\n\n%s\n" % [header, ext, node]
+
+
+## True if the scene at [param scene_path] is an inherited scene of [param source_file].
+static func _inherits_from(scene_path: String, source_file: String) -> bool:
+	var text := FileAccess.get_file_as_string(scene_path)
+	var root_line_start := text.find("[node ")
+	if root_line_start < 0:
+		return false
+	var root_line := text.substr(root_line_start, text.find("]", root_line_start) - root_line_start)
+	return root_line.contains("instance=") and text.contains("path=\"%s\"" % source_file)
 
 
 static func _has_skeleton(node: Node) -> bool:

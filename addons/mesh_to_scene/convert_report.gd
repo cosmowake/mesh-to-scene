@@ -9,6 +9,10 @@ extends RefCounted
 ## and skipped-existing ones. The MeshLibrary is built from this list.
 var created_scenes: PackedStringArray = []
 
+## res:// paths of inherited scenes made (or kept) for animated models. They are
+## not part of [member created_scenes] and never go into the MeshLibrary.
+var animated_scenes: PackedStringArray = []
+
 ## res:// paths of existing scenes whose generated nodes were refreshed in place.
 var updated: PackedStringArray = []
 
@@ -57,6 +61,8 @@ func summary() -> String:
 		lines.append("Replaced: %d" % overwritten.size())
 	if skipped_existing.size() > 0:
 		lines.append("Skipped (already exist): %d" % skipped_existing.size())
+	if animated_scenes.size() > 0:
+		lines.append("Animated (inherited) scenes: %d" % animated_scenes.size())
 	if skipped_files.size() > 0:
 		lines.append("Skipped files (no mesh): %d" % skipped_files.size())
 	if materials_extracted.size() > 0:

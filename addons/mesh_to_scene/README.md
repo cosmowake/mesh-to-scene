@@ -23,6 +23,8 @@ MeshLibrary in one pass.
 - Shared materials: save each material once to a folder and reuse it across all
   scenes (and kits), or swap materials by name with a material map.
 - Name templates such as `{file}_{name}`.
+- Animated models (skeleton / AnimationPlayer) as inherited scenes that keep
+  their animations and follow re-imports.
 - Level of detail: automatic LODs for every mesh, and hand-made `_LOD0`,
   `_LOD1`… meshes grouped into one scene that switches by distance.
 - Live file count, progress bar, and a color-coded result log. Settings are
@@ -47,6 +49,17 @@ Fill in the dock and press **Convert**:
 - **Scan recursively** — also scan sub-folders. The count below shows how many
   files will be converted.
 - **File types** — which extensions to include (`.fbx`, `.glb`, `.gltf`).
+- **Animated models** — files with a `Skeleton3D` or an `AnimationPlayer`:
+  - `Bake as static` *(default)* — like any other file: one static scene
+    per mesh; the animation is dropped (a warning is logged).
+  - `Inherited scene` — one scene per file, named after the
+    file, that inherits the imported model exactly like
+    *Scene → New Inherited Scene*. Skeleton, skin, `AnimationPlayer` and all
+    animations are kept, and re-importing the model updates the scene. Add your
+    own nodes (a `CharacterBody3D` parent, scripts, attachments) on top.
+    Collision, LOD, material and MeshLibrary options do not apply to these
+    scenes; on re-run, `Update` leaves them untouched (they already follow the
+    source), `Replace` rewrites them.
 - **Name template** — name of each scene and MeshLibrary item. Tokens: `{name}`
   (mesh node name), `{file}` (source file name), `{folder}` (source file's
   folder), `{index}` (mesh number within its file). Default `{name}`. If two
@@ -92,8 +105,8 @@ Fill in the dock and press **Convert**:
   - **Generate previews** — render a thumbnail per item.
 
 Each `MeshInstance3D` found in a file becomes its own scene, named after the
-mesh node. Files with a skeleton/skin are exported as static geometry (a
-warning is logged); files with no mesh are skipped.
+mesh node (or, with hand-made LODs, one scene per LOD group). Files with no
+mesh are skipped.
 
 ## Re-running on an existing project
 

@@ -28,6 +28,7 @@ var _collision_type_option: OptionButton
 var _layer_picker: MenuButton
 var _mask_picker: MenuButton
 var _scene_root_option: OptionButton
+var _animated_option: OptionButton
 
 var _name_template_edit: LineEdit
 var _name_preview_label: Label
@@ -88,6 +89,8 @@ func _ready() -> void:
 	_add_heading("Scene")
 	_scene_root_option = _add_option("Scene root", ["MeshInstance3D", "StaticBody3D"],
 		"Root node of each generated scene.\nMeshInstance3D: collision (if any) is nested in a StaticBody3D.\nStaticBody3D: the mesh and collision are its children.")
+	_animated_option = _add_option("Animated models", ["Bake as static", "Inherited scene"],
+		"Files with a skeleton or an AnimationPlayer.\nBake as static meshes: same as any other file — one static scene per mesh, animation is dropped.\nInherited scene: one scene per file that inherits the imported model (like Scene → New Inherited Scene). Skeleton, skin and AnimationPlayer are kept, and re-imports update it automatically. Collision, LOD, materials and the MeshLibrary do not apply to it.")
 	_name_template_edit = _add_line_edit("Name template", "{name}",
 		"Name of each scene and MeshLibrary item.\nTokens: {name} mesh node name, {file} source file name, {folder} source folder name, {index} mesh number within its file.")
 	_name_template_edit.text_changed.connect(func(_t: String) -> void: _update_name_preview())
@@ -284,6 +287,9 @@ func _add_option(label_text: String, items: Array, tooltip := "", parent: Node =
 	parent.add_child(label)
 
 	var option := OptionButton.new()
+	# Size to the dock, not to the longest item, so long labels never widen it.
+	option.fit_to_longest_item = false
+	option.clip_text = true
 	for item in items:
 		option.add_item(item)
 	option.tooltip_text = tooltip
@@ -322,6 +328,7 @@ func _add_layer_picker(label_text: String, tooltip: String, parent: Node) -> Men
 
 	var button := MenuButton.new()
 	button.flat = false
+	button.clip_text = true
 	button.tooltip_text = tooltip
 	button.alignment = HORIZONTAL_ALIGNMENT_LEFT
 	var popup := button.get_popup()
@@ -575,7 +582,7 @@ func _on_convert_pressed() -> void:
 
 	# Refresh the FileSystem dock so the newly created scenes appear right away —
 	# Godot does not rescan on its own after files are written to disk.
-	if not report.created_scenes.is_empty():
+	if not report.created_scenes.is_empty() or not report.animated_scenes.is_empty():
 		EditorInterface.get_resource_filesystem().scan()
 		_reload_open_scenes(report)
 
@@ -607,6 +614,8 @@ func _show_report(report: MeshToSceneReport) -> void:
 		lines.append("Replaced: %d" % report.overwritten.size())
 	if report.skipped_existing.size() > 0:
 		lines.append("Skipped (already exist): %d" % report.skipped_existing.size())
+	if report.animated_scenes.size() > 0:
+		lines.append("Animated (inherited) scenes: %d" % report.animated_scenes.size())
 	if report.skipped_files.size() > 0:
 		lines.append("Skipped (no mesh): %d" % report.skipped_files.size())
 	if report.materials_extracted.size() > 0:
@@ -646,6 +655,7 @@ func _collect_options() -> MeshToSceneOptions:
 	options.collision_layer = _get_layer_bits(_layer_picker)
 	options.collision_mask = _get_layer_bits(_mask_picker)
 	options.scene_root = _scene_root_option.selected
+	options.animated_mode = _animated_option.selected
 
 	options.name_template = _name_template_edit.text.strip_edges()
 	options.generate_lods = _generate_lods_check.button_pressed
@@ -693,6 +703,7 @@ func _save_settings(options: MeshToSceneOptions) -> void:
 	config.set_value("mesh_to_scene", "collision_layer", options.collision_layer)
 	config.set_value("mesh_to_scene", "collision_mask", options.collision_mask)
 	config.set_value("mesh_to_scene", "scene_root", options.scene_root)
+	config.set_value("mesh_to_scene", "animated_mode", options.animated_mode)
 	config.set_value("mesh_to_scene", "name_template", options.name_template)
 	config.set_value("mesh_to_scene", "generate_lods", options.generate_lods)
 	config.set_value("mesh_to_scene", "handmade_lods", options.handmade_lods)
@@ -727,6 +738,7 @@ func _load_settings() -> void:
 	_set_layer_bits(_layer_picker, config.get_value("mesh_to_scene", "collision_layer", 1))
 	_set_layer_bits(_mask_picker, config.get_value("mesh_to_scene", "collision_mask", 1))
 	_scene_root_option.selected = config.get_value("mesh_to_scene", "scene_root", 0)
+	_animated_option.selected = config.get_value("mesh_to_scene", "animated_mode", 0)
 
 	_name_template_edit.text = config.get_value("mesh_to_scene", "name_template", "{name}")
 	_generate_lods_check.button_pressed = config.get_value("mesh_to_scene", "generate_lods", true)
